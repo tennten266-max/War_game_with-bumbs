@@ -38,6 +38,7 @@ export default function HomePage() {
     startHosting,
     connectToHost,
     disconnect,
+    leaveRoom,
     sendMessage,
     onMessage,
   } = useWebRTCContext();
@@ -70,7 +71,7 @@ export default function HomePage() {
 
   // 退出 / キャンセル（初期画面へ戻る）
   const handleLeaveRoom = () => {
-    disconnect();
+    leaveRoom(role === 'host' ? 'ホストが部屋を解散しました。' : '相手が部屋を退出しました。');
     setIsHostCreated(false);
     setInputHostId('');
   };
@@ -202,7 +203,7 @@ export default function HomePage() {
               >
                 <div className="flex items-center gap-1 mb-1">
                   <span className="text-sm">📶</span>
-                  <span className="text-[11px] font-black leading-tight">DS風ローカル</span>
+                  <span className="text-[11px] font-black leading-tight">ローカル通信</span>
                 </div>
                 <p className="text-[9px] text-gray-400 leading-tight">同じWi-Fi/テザリング (超低遅延 1~3ms)</p>
               </button>

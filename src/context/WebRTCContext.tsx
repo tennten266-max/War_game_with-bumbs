@@ -32,6 +32,7 @@ interface WebRTCContextType {
   startHosting: () => void;
   connectToHost: (hostId: string) => void;
   disconnect: () => void;
+  leaveRoom: (reason?: string) => void;
   sendMessage: (data: ClientMessage | HostMessage) => void;
   onMessage: (callback: (data: any) => void) => () => void;
 }

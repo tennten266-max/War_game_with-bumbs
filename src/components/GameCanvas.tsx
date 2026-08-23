@@ -20,6 +20,7 @@ const GameCanvas = forwardRef<GameCanvasHandle>((_, ref) => {
     opponentName,
     isConnected,
     disconnect,
+    leaveRoom,
     sendMessage,
     onMessage,
   } = useWebRTCContext();
@@ -38,6 +39,7 @@ const GameCanvas = forwardRef<GameCanvasHandle>((_, ref) => {
 
   // タイムアウト・切断検知状態
   const [timeoutReason, setTimeoutReason] = useState<'INACTIVE' | 'DISCONNECTED' | null>(null);
+  const [timeoutMessage, setTimeoutMessage] = useState<string>('相手の動きがみられないため、ゲームを終了します。');
   const [countdown, setCountdown] = useState<number>(3);
 
   // 自機および相手の座標管理（Client-side Prediction & Lerp補間用）
@@ -57,6 +59,8 @@ const GameCanvas = forwardRef<GameCanvasHandle>((_, ref) => {
   const bombsRef = useRef<Bomb[]>([]);
   const explosionsRef = useRef<Explosion[]>([]);
   const lastOpponentActionTimeRef = useRef<number>(Date.now());
+  const lastMyActionTimeRef = useRef<number>(Date.now());
+  const gameMountedTimeRef = useRef<number>(Date.now());
 
   // 表示名計算
   const p1DisplayName = currentRole === 'host' ? (playerName || '1P (Host)') : (opponentName || '1P (Host)');
@@ -80,6 +84,7 @@ const GameCanvas = forwardRef<GameCanvasHandle>((_, ref) => {
     bombsRef.current = [];
     explosionsRef.current = [];
     lastOpponentActionTimeRef.current = Date.now();
+    lastMyActionTimeRef.current = Date.now();
     setTimeoutReason(null);
     setGameState('PLAYING');
   }, [currentRole]);
@@ -99,14 +104,28 @@ const GameCanvas = forwardRef<GameCanvasHandle>((_, ref) => {
         }
       }
 
-      if (data.type === 'PLACE_BOMB') {
-        bombsRef.current.push({
-          ...data.bomb,
-          createdAt: Date.now(),
-        });
+      if (data.type === 'PLAYER_TRANSFORM') {
+        if (data.transform.playerId !== currentRole) {
+          targetOpponentPosRef.current = { x: data.transform.x, y: data.transform.y };
+        }
       }
 
-      if (data.type === 'DAMAGE' || data.type === 'HP_SYNC') {
+      if (data.type === 'PLACE_BOMB' || data.type === 'BOMB_PLACED') {
+        const bomb = (data as any).bomb;
+        if (bomb) {
+          bombsRef.current.push({
+            ...bomb,
+            createdAt: Date.now(),
+          });
+        }
+      }
+
+      if (data.type === 'STATE_SYNC') {
+        p1HpRef.current = data.hostHp;
+        p2HpRef.current = data.guestHp;
+        setP1Hp(data.hostHp);
+        setP2Hp(data.guestHp);
+      } else if (data.type === 'DAMAGE' || data.type === 'HP_SYNC') {
         if (typeof data.p1Hp === 'number' && typeof data.p2Hp === 'number') {
           p1HpRef.current = data.p1Hp;
           p2HpRef.current = data.p2Hp;
@@ -115,42 +134,75 @@ const GameCanvas = forwardRef<GameCanvasHandle>((_, ref) => {
         }
       }
 
+      if (data.type === 'GAME_OVER') {
+        if (currentRole === data.winner) {
+          setGameState('WIN');
+        } else {
+          setGameState('LOSE');
+        }
+      }
+
       if (data.type === 'RETRY') {
         resetGame();
       }
 
-      if (data.type === 'RETURN_TO_LOBBY') {
-        router.push('/');
+      // 相手からの退出・解散イベント受信 ➔ 即座に初期画面へ強制送還
+      if (data.type === 'RETURN_TO_LOBBY' || data.type === 'LEAVE_ROOM' || data.type === 'ROOM_DISBANDED' || data.type === 'DISCONNECT') {
+        setTimeoutReason('DISCONNECTED');
+        setTimeoutMessage(data.reason || (data.type === 'ROOM_DISBANDED' ? 'ホストが部屋を解散しました。' : '相手が部屋を退出しました。'));
       }
 
-      if (data.type === 'DISCONNECT') {
-        disconnect();
-        router.push('/');
+      // 相手からの無操作タイムアウト強制終了イベント受信 ➔ 即座に停止
+      if (data.type === 'TIMEOUT_DISCONNECT') {
+        setTimeoutReason('INACTIVE');
+        setTimeoutMessage(data.reason || '10秒以上操作がなかったため対戦を終了しました。');
       }
     });
 
     return unsubscribe;
-  }, [onMessage, resetGame, router, disconnect, currentRole, isCpuMode]);
+  }, [onMessage, resetGame, router, currentRole, isCpuMode]);
 
-  // 相手の切断・放置検知タイマー（オンライン対戦時のみ判定）
+  // 10秒無操作タイムアウト ＆ 相手の切断検知タイマー
   useEffect(() => {
     if (isCpuMode || gameState !== 'PLAYING' || timeoutReason !== null) {
       return;
     }
 
     const checkInterval = setInterval(() => {
-      const elapsed = Date.now() - lastOpponentActionTimeRef.current;
-      if (!isConnected) {
-        setTimeoutReason('DISCONNECTED');
-      } else if (elapsed >= 10000) {
-        setTimeoutReason('INACTIVE');
+      const now = Date.now();
+      const timeSinceMount = now - gameMountedTimeRef.current;
+
+      // ゲーム開始6秒後から判定開始
+      if (timeSinceMount > 6000) {
+        // 1. 自機の10秒無操作判定 ➔ 相手へ通知して双方強制終了
+        if (now - lastMyActionTimeRef.current >= 10000) {
+          sendMessage({
+            type: 'TIMEOUT_DISCONNECT',
+            reason: '10秒以上操作がなかったため対戦を終了しました。',
+          });
+          setTimeoutReason('INACTIVE');
+          setTimeoutMessage('10秒以上操作がなかったため対戦を終了しました。');
+          return;
+        }
+
+        // 2. 相手からのアクションが12秒以上途絶した場合
+        if (now - lastOpponentActionTimeRef.current >= 12000) {
+          setTimeoutReason('INACTIVE');
+          setTimeoutMessage('相手の応答が途絶えたため、ゲームを終了します。');
+        }
+
+        // 3. 接続切断検知
+        if (!isConnected) {
+          setTimeoutReason('DISCONNECTED');
+          setTimeoutMessage('相手との接続が切断されました。');
+        }
       }
     }, 500);
 
     return () => {
       clearInterval(checkInterval);
     };
-  }, [gameState, isConnected, timeoutReason, isCpuMode]);
+  }, [gameState, isConnected, timeoutReason, isCpuMode, sendMessage]);
 
   // タイムアウト発生時の自動リダイレクトカウントダウン（3秒後に初期画面へ遷移）
   useEffect(() => {
@@ -161,6 +213,7 @@ const GameCanvas = forwardRef<GameCanvasHandle>((_, ref) => {
       setCountdown((prev) => {
         if (prev <= 1) {
           clearInterval(timer);
+          leaveRoom('タイムアウトにより対戦を終了しました。');
           router.push('/');
           return 0;
         }
@@ -171,7 +224,7 @@ const GameCanvas = forwardRef<GameCanvasHandle>((_, ref) => {
     return () => {
       clearInterval(timer);
     };
-  }, [timeoutReason, router]);
+  }, [timeoutReason, router, leaveRoom]);
 
   // HP判定による勝敗決定
   useEffect(() => {
@@ -187,6 +240,7 @@ const GameCanvas = forwardRef<GameCanvasHandle>((_, ref) => {
   // 移動処理（Client-side Prediction ＆ 30Hz送信スロットリング）
   const handleMoveInput = useCallback((vector: Vector2D) => {
     if (gameState !== 'PLAYING' || timeoutReason !== null) return;
+    lastMyActionTimeRef.current = Date.now();
     const speed = 4;
 
     // 自機位置を即座に更新
@@ -223,6 +277,7 @@ const GameCanvas = forwardRef<GameCanvasHandle>((_, ref) => {
   // 爆弾設置
   const placeBomb = useCallback(() => {
     if (gameState !== 'PLAYING' || timeoutReason !== null) return;
+    lastMyActionTimeRef.current = Date.now();
     const myPos = currentRole === 'host' ? p1PosRef.current : p2PosRef.current;
 
     const newBomb: Bomb = {
@@ -282,19 +337,23 @@ const GameCanvas = forwardRef<GameCanvasHandle>((_, ref) => {
   // ② 設定を変えて再戦（ロビーに戻る）
   const handleReturnToLobby = () => {
     if (!isCpuMode) {
-      sendMessage({ type: 'RETURN_TO_LOBBY' });
+      leaveRoom('相手がロビーに戻りました。');
     }
     router.push('/');
   };
 
   // ③ 部屋を解散してホームへ
   const handleLeaveGame = () => {
-    disconnect();
+    if (!isCpuMode) {
+      leaveRoom(currentRole === 'host' ? 'ホストが部屋を解散しました。' : '相手が部屋を退出しました。');
+    }
     router.push('/');
   };
 
   const handleReturnHome = () => {
-    disconnect();
+    if (!isCpuMode) {
+      leaveRoom('相手が部屋を退出しました。');
+    }
     router.push('/');
   };
 
@@ -515,7 +574,7 @@ const GameCanvas = forwardRef<GameCanvasHandle>((_, ref) => {
 
         {/* タイムアウト・切断検知ダイアログ */}
         {timeoutReason && (
-          <div className="absolute inset-0 bg-black/85 backdrop-blur-md rounded-xl flex flex-col items-center justify-center p-6 space-y-4 text-center z-20 animate-fade-in">
+          <div className="absolute inset-0 bg-black/90 backdrop-blur-md rounded-xl flex flex-col items-center justify-center p-6 space-y-4 text-center z-50 animate-fade-in pointer-events-auto touch-auto">
             <div className="w-14 h-14 rounded-full bg-amber-500/20 border-2 border-amber-500 flex items-center justify-center text-2xl">
               ⚠️
             </div>
@@ -524,24 +583,29 @@ const GameCanvas = forwardRef<GameCanvasHandle>((_, ref) => {
                 {timeoutReason === 'INACTIVE' ? '通信タイムアウト' : '接続切断'}
               </h3>
               <p className="text-sm text-gray-200 font-medium">
-                相手の動きがみられないため、ゲームを終了します。
+                {timeoutMessage}
               </p>
-              <p className="text-xs text-gray-400">
-                {countdown} 秒後に初期画面へ戻ります...
+              <p className="text-xs text-amber-300 font-bold">
+                {countdown} 秒後に初期画面へ自動遷移します...
               </p>
             </div>
             <button
-              onClick={handleReturnHome}
-              className="px-5 py-2.5 bg-gray-800 hover:bg-gray-700 border border-gray-600 font-bold rounded-xl shadow-lg transition active:scale-95 text-sm text-white"
+              type="button"
+              onClick={(e) => {
+                e.preventDefault();
+                e.stopPropagation();
+                handleReturnHome();
+              }}
+              className="px-6 py-3 bg-gradient-to-r from-blue-600 to-indigo-600 hover:from-blue-500 hover:to-indigo-500 border border-blue-400/50 font-black rounded-xl shadow-xl transition active:scale-95 text-sm text-white cursor-pointer pointer-events-auto z-50"
             >
-              今すぐ初期画面に戻る
+              🏠 今すぐ初期画面に戻る
             </button>
           </div>
         )}
 
         {/* 勝敗判定リザルト画面（3つの選択肢） */}
         {!timeoutReason && gameState !== 'PLAYING' && (
-          <div className="absolute inset-0 bg-black/85 backdrop-blur-md rounded-xl flex flex-col items-center justify-center p-6 space-y-4 animate-fade-in z-10 text-center">
+          <div className="absolute inset-0 bg-black/90 backdrop-blur-md rounded-xl flex flex-col items-center justify-center p-6 space-y-4 animate-fade-in z-50 text-center pointer-events-auto touch-auto">
             <div className="space-y-1">
               <h2 className={`text-4xl font-black ${gameState === 'WIN' ? 'text-yellow-400' : 'text-red-500'}`}>
                 {gameState === 'WIN' ? '🏆 VICTORY!' : '💀 DEFEAT...'}
@@ -554,8 +618,13 @@ const GameCanvas = forwardRef<GameCanvasHandle>((_, ref) => {
             <div className="w-full max-w-xs space-y-2.5 pt-2">
               {/* ① 同じルールで即時再戦 */}
               <button
-                onClick={handleRetry}
-                className="w-full py-3 bg-gradient-to-r from-blue-600 to-indigo-600 hover:from-blue-500 hover:to-indigo-500 font-black text-sm rounded-xl shadow-lg transition active:scale-95 flex items-center justify-center gap-2"
+                type="button"
+                onClick={(e) => {
+                  e.preventDefault();
+                  e.stopPropagation();
+                  handleRetry();
+                }}
+                className="w-full py-3 bg-gradient-to-r from-blue-600 to-indigo-600 hover:from-blue-500 hover:to-indigo-500 font-black text-sm rounded-xl shadow-lg transition active:scale-95 flex items-center justify-center gap-2 cursor-pointer pointer-events-auto"
               >
                 <span>🔄</span>
                 <span>同じルールで再戦</span>
@@ -563,8 +632,13 @@ const GameCanvas = forwardRef<GameCanvasHandle>((_, ref) => {
 
               {/* ② 設定を変えて再戦（ロビーに戻る） */}
               <button
-                onClick={handleReturnToLobby}
-                className="w-full py-2.5 bg-amber-600 hover:bg-amber-500 text-black font-extrabold text-xs rounded-xl shadow-md transition active:scale-95 flex items-center justify-center gap-2"
+                type="button"
+                onClick={(e) => {
+                  e.preventDefault();
+                  e.stopPropagation();
+                  handleReturnToLobby();
+                }}
+                className="w-full py-2.5 bg-amber-600 hover:bg-amber-500 text-black font-extrabold text-xs rounded-xl shadow-md transition active:scale-95 flex items-center justify-center gap-2 cursor-pointer pointer-events-auto"
               >
                 <span>⚙️</span>
                 <span>設定を変えて再戦 (ロビーに戻る)</span>
@@ -572,8 +646,13 @@ const GameCanvas = forwardRef<GameCanvasHandle>((_, ref) => {
 
               {/* ③ 部屋を解散してホームへ */}
               <button
-                onClick={handleLeaveGame}
-                className="w-full py-2 bg-gray-800 hover:bg-gray-700 text-gray-400 hover:text-white font-bold text-xs rounded-xl border border-gray-700 transition active:scale-95 flex items-center justify-center gap-2"
+                type="button"
+                onClick={(e) => {
+                  e.preventDefault();
+                  e.stopPropagation();
+                  handleLeaveGame();
+                }}
+                className="w-full py-2 bg-gray-800 hover:bg-gray-700 text-gray-400 hover:text-white font-bold text-xs rounded-xl border border-gray-700 transition active:scale-95 flex items-center justify-center gap-2 cursor-pointer pointer-events-auto"
               >
                 <span>🚪</span>
                 <span>部屋を解散してホームへ</span>

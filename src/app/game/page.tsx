@@ -10,35 +10,27 @@ import InfoModal from '@/components/InfoModal';
 
 export default function GamePage() {
   const router = useRouter();
-  // 1. onMessage をコンテキストから取得
-  const { role, isConnected, playerName, bombMode, bombInterval, onMessage } = useWebRTCContext();
+  const { role, isConnected, isCpuMode, playerName, bombMode, bombInterval, onMessage } = useWebRTCContext();
   const canvasRef = useRef<GameCanvasHandle>(null);
+  const hasEnteredRef = useRef<boolean>(false);
+
+  useEffect(() => {
+    if (isConnected || role || isCpuMode) {
+      hasEnteredRef.current = true;
+    }
+  }, [isConnected, role, isCpuMode]);
 
   // 未接続で直接 /game に来た場合はトップページへリダイレクト
   useEffect(() => {
-    if (!isConnected && !role) {
-      router.push('/');
-    }
-  }, [isConnected, role, router]);
-
-  // 2. 相手からのネットワークメッセージ受信ハンドラー（ここを追加）
-  useEffect(() => {
-    if (!onMessage) return;
-
-    const unsubscribe = onMessage((data) => {
-      // GameCanvas 側の受信用メソッド（またはデータ処理）を呼び出す
-      if (canvasRef.current) {
-        // GameCanvasに handleNetworkMessage など受信処理メソッドがあれば呼び出す
-        if ('handleNetworkMessage' in canvasRef.current && typeof (canvasRef.current as any).handleNetworkMessage === 'function') {
-          (canvasRef.current as any).handleNetworkMessage(data);
+    if (!hasEnteredRef.current && !isConnected && !role && !isCpuMode) {
+      const timer = setTimeout(() => {
+        if (!isConnected && !role && !isCpuMode) {
+          router.push('/');
         }
-      }
-    });
-
-    return () => {
-      unsubscribe();
-    };
-  }, [onMessage]);
+      }, 1000);
+      return () => clearTimeout(timer);
+    }
+  }, [isConnected, role, isCpuMode, router]);
 
   // バーチャルパッド操作ハンドラ
   const handlePadMove = useCallback((vector: { x: number; y: number; active: boolean }) => {
@@ -50,10 +42,6 @@ export default function GamePage() {
   const handlePlaceBomb = useCallback(() => {
     canvasRef.current?.placeBomb();
   }, []);
-
-  if (!isConnected && !role) {
-    return null;
-  }
 
   const isHost = !role || role === 'host';
   const displayInterval = (bombInterval || 2.0).toFixed(1);

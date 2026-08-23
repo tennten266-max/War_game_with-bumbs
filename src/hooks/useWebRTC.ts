@@ -108,14 +108,41 @@ export function useWebRTC() {
       }
     }
 
-    // 1. 切断メッセージ
-    if (data.type === 'DISCONNECT') {
+    // 1. 切断・退室・タイムアウトメッセージ
+    if (data.type === 'DISCONNECT' || data.type === 'LEAVE_ROOM' || data.type === 'ROOM_DISBANDED') {
       clearHandshake();
+      stopRelayPolling();
+      if (dataConnRef.current) {
+        try { dataConnRef.current.close(); } catch {}
+        dataConnRef.current = null;
+      }
+      if (pusherRef.current && channelRef.current) {
+        pusherRef.current.unsubscribe(channelRef.current.name);
+        channelRef.current = null;
+      }
       setIsConnected(false);
       setRole(null);
       roleRef.current = null;
       setOpponentName('');
-      setConnectionError('相手が退出しました。');
+      setConnectionError(data.reason || (data.type === 'ROOM_DISBANDED' ? 'ホストが部屋を解散しました。' : '相手が退室しました。'));
+    }
+
+    if (data.type === 'TIMEOUT_DISCONNECT') {
+      clearHandshake();
+      stopRelayPolling();
+      if (dataConnRef.current) {
+        try { dataConnRef.current.close(); } catch {}
+        dataConnRef.current = null;
+      }
+      if (pusherRef.current && channelRef.current) {
+        pusherRef.current.unsubscribe(channelRef.current.name);
+        channelRef.current = null;
+      }
+      setIsConnected(false);
+      setRole(null);
+      roleRef.current = null;
+      setOpponentName('');
+      setConnectionError(data.reason || '10秒以上無操作だったため、対戦が自動終了しました。');
     }
 
     // 2. 2Pからの参加検知 (CLIENT_JOINED / PLAYER_INFO) - 1P (Host) 側で受信
@@ -750,24 +777,10 @@ export function useWebRTC() {
   const disconnect = useCallback(() => {
     clearHandshake();
     stopRelayPolling();
-    const roomId = currentRoomIdRef.current;
-    const currentRole = roleRef.current;
 
     if (dataConnRef.current) {
       try { dataConnRef.current.close(); } catch {}
       dataConnRef.current = null;
-    }
-
-    if (roomId && currentRole && gameModeRef.current === 'online') {
-      fetch('/api/relay', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          action: 'leave_room',
-          roomId: roomId,
-          role: currentRole,
-        }),
-      }).catch(() => {});
     }
 
     if (pusherRef.current && channelRef.current) {
@@ -781,9 +794,43 @@ export function useWebRTC() {
     setRole(null);
     roleRef.current = null;
     setOpponentName('');
-    setConnectionError(null);
     processedMessageIdsRef.current.clear();
   }, [stopRelayPolling, clearHandshake]);
+
+  const leaveRoom = useCallback((reason?: string) => {
+    const currentRole = roleRef.current;
+    const leaveType = currentRole === 'host' ? 'ROOM_DISBANDED' : 'LEAVE_ROOM';
+    const payload = {
+      type: leaveType,
+      reason: reason || (currentRole === 'host' ? 'ホストが部屋を解散しました。' : '相手が退室しました。'),
+    };
+
+    if (dataConnRef.current && dataConnRef.current.open) {
+      try { dataConnRef.current.send(payload); } catch {}
+    }
+
+    if (channelRef.current) {
+      try {
+        channelRef.current.trigger('client-LEAVE_ROOM', payload);
+        channelRef.current.trigger('client-game-event', payload);
+      } catch {}
+    }
+
+    const roomId = currentRoomIdRef.current;
+    if (roomId && currentRole && gameModeRef.current === 'online') {
+      fetch('/api/relay', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          action: 'leave_room',
+          roomId: roomId,
+          role: currentRole,
+        }),
+      }).catch(() => {});
+    }
+
+    disconnect();
+  }, [disconnect]);
 
   const onMessage = useCallback((callback: (data: any) => void) => {
     listenersRef.current.add(callback);
@@ -819,6 +866,7 @@ export function useWebRTC() {
     startHosting,
     connectToHost,
     disconnect,
+    leaveRoom,
     sendMessage,
     onMessage,
   };

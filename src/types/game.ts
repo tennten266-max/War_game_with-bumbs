@@ -53,8 +53,11 @@ export type GameMessage =
   | { type: 'DAMAGE'; targetRole: 'host' | 'guest'; p1Hp: number; p2Hp: number }
   | { type: 'HP_SYNC'; p1Hp: number; p2Hp: number }
   | { type: 'RETRY' }
-  | { type: 'RETURN_TO_LOBBY' }
-  | { type: 'DISCONNECT' }
+  | { type: 'RETURN_TO_LOBBY'; reason?: string }
+  | { type: 'LEAVE_ROOM'; reason?: string }
+  | { type: 'ROOM_DISBANDED'; reason?: string }
+  | { type: 'TIMEOUT_DISCONNECT'; reason?: string }
+  | { type: 'DISCONNECT'; reason?: string }
   | { type: 'PLAYER_INFO'; name: string; bombMode: BombMode; bombInterval?: number };
 
 // 既存互換用型定義
