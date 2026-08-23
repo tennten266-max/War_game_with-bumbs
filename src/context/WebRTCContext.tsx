@@ -3,13 +3,16 @@
 
 import React, { createContext, useContext } from 'react';
 import { useWebRTC } from '@/hooks/useWebRTC';
-import { Vector2D, ClientMessage, HostMessage, BombMode, GameMode } from '@/types/game';
+import { Vector2D, ClientMessage, HostMessage, BombMode, GameMode, ConnectionMode } from '@/types/game';
 
 interface WebRTCContextType {
+  connectionMode: ConnectionMode;
+  setConnectionMode: (mode: ConnectionMode) => void;
   gameMode: GameMode;
   isCpuMode: boolean;
   setGameMode: (mode: GameMode) => void;
   startCpuGame: () => void;
+  startGame: () => void;
   peerId: string;
   isConnected: boolean;
   isConnecting: boolean;

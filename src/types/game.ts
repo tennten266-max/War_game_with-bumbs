@@ -5,6 +5,16 @@ export interface Vector2D {
   y: number;
 }
 
+export interface PlayerTransform {
+  playerId: 'host' | 'guest';
+  x: number;
+  y: number;
+  vx?: number;
+  vy?: number;
+  angle?: number;
+  timestamp: number;
+}
+
 export interface Bomb {
   id: string;
   x: number;
@@ -26,8 +36,15 @@ export interface Explosion {
 
 export type BombMode = 'manual' | 'auto';
 export type GameMode = 'online' | 'cpu';
+export type ConnectionMode = 'local_p2p' | 'webrtc_online' | 'pusher';
 
 export type GameMessage =
+  | { type: 'PLAYER_TRANSFORM'; transform: PlayerTransform }
+  | { type: 'BOMB_PLACED'; bomb: Bomb }
+  | { type: 'STATE_SYNC'; hostHp: number; guestHp: number; timestamp: number }
+  | { type: 'GAME_OVER'; winner: 'host' | 'guest'; reason?: string }
+  | { type: 'CLIENT_JOINED'; guestName: string; name?: string; bombMode?: BombMode; bombInterval?: number }
+  | { type: 'HOST_ACK'; hostName: string; config?: { bombMode: BombMode; bombInterval: number }; bombMode?: BombMode; bombInterval?: number }
   | { type: 'START_GAME'; bombMode?: BombMode; bombInterval?: number }
   | { type: 'ROOM_SETTINGS'; bombMode: BombMode; bombInterval: number }
   | { type: 'HOST_CONFIG'; bombMode: BombMode; bombInterval: number }

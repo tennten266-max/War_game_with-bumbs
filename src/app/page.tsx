@@ -4,7 +4,7 @@
 import { useState, useEffect } from 'react';
 import { useRouter } from 'next/navigation';
 import { useWebRTCContext } from '@/context/WebRTCContext';
-import { GameMessage, BombMode } from '@/types/game';
+import { GameMessage, BombMode, ConnectionMode } from '@/types/game';
 import InfoModal from '@/components/InfoModal';
 
 const INTERVAL_OPTIONS = [0.5, 1.0, 1.5, 2.0, 2.5, 3.0];
@@ -12,10 +12,13 @@ const INTERVAL_OPTIONS = [0.5, 1.0, 1.5, 2.0, 2.5, 3.0];
 export default function HomePage() {
   const router = useRouter();
   const {
+    connectionMode,
+    setConnectionMode,
     gameMode,
     isCpuMode,
     setGameMode,
     startCpuGame,
+    startGame,
     peerId,
     isConnected,
     isConnecting,
@@ -74,8 +77,7 @@ export default function HomePage() {
 
   // ホストが「対戦を開始する」を押した時
   const handleStartGame = () => {
-    sendMessage({ type: 'START_GAME', bombMode, bombInterval });
-    // データチャネルへの送信完了を確実にするため少し遅延を入れて遷移
+    startGame();
     setTimeout(() => {
       router.push('/game');
     }, 50);
@@ -112,7 +114,7 @@ export default function HomePage() {
           <p className="text-xs text-gray-400 font-medium">リアルタイム 2D 戦車爆弾バトル</p>
         </div>
 
-        {/* モード選択タブ（2人対戦 / 1人プレイ） */}
+        {/* プレイモード選択タブ（2人対戦 / 1人プレイ） */}
         {!isWaitingOrConnected && (
           <div className="grid grid-cols-2 p-1 bg-gray-900 rounded-2xl border border-gray-800 shadow-lg">
             <button
@@ -128,7 +130,7 @@ export default function HomePage() {
               }`}
             >
               <span>🌐</span>
-              <span>2人対戦 (オンライン)</span>
+              <span>2人対戦 (通信対戦)</span>
             </button>
             <button
               type="button"
@@ -172,6 +174,71 @@ export default function HomePage() {
                 className="flex-1 py-2.5 bg-gray-800 hover:bg-gray-700 text-gray-300 font-bold rounded-xl border border-gray-600 transition active:scale-95 text-center text-xs"
               >
                 🏠 ホームに戻る
+              </button>
+            </div>
+          </div>
+        )}
+
+        {/* 2人対戦時の「3つの通信モード選択」パネル */}
+        {!isWaitingOrConnected && activeTab === 'online' && (
+          <div className="bg-gray-900/90 p-4 rounded-2xl border border-gray-800 shadow-xl space-y-2.5 text-left backdrop-blur-sm animate-fade-in">
+            <label className="text-xs font-bold text-gray-300 flex items-center justify-between">
+              <span className="flex items-center gap-1.5">
+                <span>📡</span> 通信接続モードを選択
+              </span>
+              <span className="text-[10px] text-blue-400 font-medium">環境に合わせて切替</span>
+            </label>
+
+            <div className="grid grid-cols-3 gap-2">
+              {/* ① DS風ローカル通信 */}
+              <button
+                type="button"
+                onClick={() => setConnectionMode('local_p2p')}
+                className={`p-2.5 rounded-xl border text-left flex flex-col justify-between transition ${
+                  connectionMode === 'local_p2p'
+                    ? 'bg-blue-600/20 border-blue-500 text-blue-300 shadow-sm shadow-blue-500/20'
+                    : 'bg-gray-800/60 border-gray-700 text-gray-400 hover:bg-gray-800 hover:text-gray-200'
+                }`}
+              >
+                <div className="flex items-center gap-1 mb-1">
+                  <span className="text-sm">📶</span>
+                  <span className="text-[11px] font-black leading-tight">DS風ローカル</span>
+                </div>
+                <p className="text-[9px] text-gray-400 leading-tight">同じWi-Fi/テザリング (超低遅延 1~3ms)</p>
+              </button>
+
+              {/* ② WebRTC P2P */}
+              <button
+                type="button"
+                onClick={() => setConnectionMode('webrtc_online')}
+                className={`p-2.5 rounded-xl border text-left flex flex-col justify-between transition ${
+                  connectionMode === 'webrtc_online'
+                    ? 'bg-indigo-600/20 border-indigo-500 text-indigo-300 shadow-sm shadow-indigo-500/20'
+                    : 'bg-gray-800/60 border-gray-700 text-gray-400 hover:bg-gray-800 hover:text-gray-200'
+                }`}
+              >
+                <div className="flex items-center gap-1 mb-1">
+                  <span className="text-sm">⚡</span>
+                  <span className="text-[11px] font-black leading-tight">WebRTC P2P</span>
+                </div>
+                <p className="text-[9px] text-gray-400 leading-tight">ネット直接P2P (高速 5~15ms)</p>
+              </button>
+
+              {/* ③ どこでも対戦 (Pusher) */}
+              <button
+                type="button"
+                onClick={() => setConnectionMode('pusher')}
+                className={`p-2.5 rounded-xl border text-left flex flex-col justify-between transition ${
+                  connectionMode === 'pusher'
+                    ? 'bg-amber-600/20 border-amber-500 text-amber-300 shadow-sm shadow-amber-500/20'
+                    : 'bg-gray-800/60 border-gray-700 text-gray-400 hover:bg-gray-800 hover:text-gray-200'
+                }`}
+              >
+                <div className="flex items-center gap-1 mb-1">
+                  <span className="text-sm">🌐</span>
+                  <span className="text-[11px] font-black leading-tight">どこでも対戦</span>
+                </div>
+                <p className="text-[9px] text-gray-400 leading-tight">4G/5G・遠隔地 (100%接続 30~60ms)</p>
               </button>
             </div>
           </div>
@@ -294,7 +361,7 @@ export default function HomePage() {
           </div>
         )}
 
-        {/* 2人対戦 (オンライン) の場合 */}
+        {/* 2人対戦 (通信対戦) の場合 */}
         {!isWaitingOrConnected && activeTab === 'online' && (
           <div className="space-y-4 bg-gray-900/90 p-5 rounded-2xl border border-gray-800 shadow-xl backdrop-blur-sm animate-fade-in">
             <button
