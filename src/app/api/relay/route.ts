@@ -10,6 +10,7 @@ interface RelayMessage {
 
 interface RoomData {
   id: string;
+  status: 'waiting' | 'playing';
   hostName: string;
   guestName: string;
   hostLastActive: number;
@@ -28,11 +29,11 @@ const globalForRelay = globalThis as unknown as {
 const rooms = globalForRelay.relayRooms || new Map<string, RoomData>();
 globalForRelay.relayRooms = rooms;
 
-// 期限切れルームのクリーンアップ（60秒以上無アクティビティ）
+// 期限切れルームのクリーンアップ（120秒以上無アクティビティ）
 function cleanupExpiredRooms() {
   const now = Date.now();
   for (const [id, room] of rooms.entries()) {
-    if (now - Math.max(room.hostLastActive, room.guestLastActive || 0) > 60000) {
+    if (now - Math.max(room.hostLastActive, room.guestLastActive || 0) > 120000) {
       rooms.delete(id);
     }
   }
@@ -56,6 +57,7 @@ export async function POST(req: NextRequest) {
     if (action === 'create_room') {
       const room: RoomData = {
         id: upperRoomId,
+        status: 'waiting',
         hostName: data?.playerName || '1P (Host)',
         guestName: '',
         hostLastActive: now,
@@ -66,14 +68,25 @@ export async function POST(req: NextRequest) {
         createdAt: now,
       };
       rooms.set(upperRoomId, room);
-      return NextResponse.json({ success: true, room: { id: room.id, bombMode: room.bombMode, bombInterval: room.bombInterval } });
+      return NextResponse.json({
+        success: true,
+        room: {
+          id: room.id,
+          status: room.status,
+          bombMode: room.bombMode,
+          bombInterval: room.bombInterval,
+        },
+      });
     }
 
     // 2. ルーム参加 (Guest)
     if (action === 'join_room') {
       const room = rooms.get(upperRoomId);
       if (!room) {
-        return NextResponse.json({ success: false, error: 'ROOM_NOT_FOUND', message: '指定されたルームが存在しません' }, { status: 404 });
+        return NextResponse.json(
+          { success: false, error: 'ROOM_NOT_FOUND', message: '指定されたルームが存在しません' },
+          { status: 404 }
+        );
       }
 
       room.guestName = data?.playerName || '2P (Guest)';
@@ -85,7 +98,8 @@ export async function POST(req: NextRequest) {
         from: 'guest',
         timestamp: now,
         data: {
-          type: 'PLAYER_INFO',
+          type: 'CLIENT_JOINED',
+          guestName: room.guestName,
           name: room.guestName,
           bombMode: room.bombMode,
           bombInterval: room.bombInterval,
@@ -97,6 +111,7 @@ export async function POST(req: NextRequest) {
         success: true,
         room: {
           id: room.id,
+          status: room.status,
           hostName: room.hostName,
           bombMode: room.bombMode,
           bombInterval: room.bombInterval,
@@ -104,7 +119,42 @@ export async function POST(req: NextRequest) {
       });
     }
 
-    // 3. メッセージ送信 (Host or Guest)
+    // 3. ゲーム開始 (Host)
+    if (action === 'start_game') {
+      const room = rooms.get(upperRoomId);
+      if (!room) {
+        return NextResponse.json({ success: false, error: 'ROOM_NOT_FOUND' }, { status: 404 });
+      }
+
+      room.status = 'playing';
+      room.hostLastActive = now;
+      if (data?.bombMode) room.bombMode = data.bombMode;
+      if (typeof data?.bombInterval === 'number') room.bombInterval = data.bombInterval;
+
+      const startMsg: RelayMessage = {
+        id: `sys-start-${now}`,
+        from: 'host',
+        timestamp: now,
+        data: {
+          type: 'START_GAME',
+          bombMode: room.bombMode,
+          bombInterval: room.bombInterval,
+        },
+      };
+      room.messages.push(startMsg);
+
+      return NextResponse.json({
+        success: true,
+        room: {
+          id: room.id,
+          status: room.status,
+          bombMode: room.bombMode,
+          bombInterval: room.bombInterval,
+        },
+      });
+    }
+
+    // 4. メッセージ送信 (Host or Guest)
     if (action === 'send_message') {
       const room = rooms.get(upperRoomId);
       if (!room) {
@@ -122,9 +172,9 @@ export async function POST(req: NextRequest) {
         data: data,
       };
 
-      // 最新50件のみ保持
+      // 最新60件保持
       room.messages.push(newMsg);
-      if (room.messages.length > 50) {
+      if (room.messages.length > 60) {
         room.messages.shift();
       }
 
@@ -137,7 +187,7 @@ export async function POST(req: NextRequest) {
       return NextResponse.json({ success: true, messageId: msgId });
     }
 
-    // 4. メッセージ受信 / ポーリング (Host or Guest)
+    // 5. メッセージ受信 / ポーリング (Host or Guest)
     if (action === 'poll_messages') {
       const room = rooms.get(upperRoomId);
       if (!room) {
@@ -167,6 +217,7 @@ export async function POST(req: NextRequest) {
         success: true,
         messages: unreadMessages,
         room: {
+          status: room.status,
           hostName: room.hostName,
           guestName: room.guestName,
           bombMode: room.bombMode,
@@ -175,7 +226,7 @@ export async function POST(req: NextRequest) {
       });
     }
 
-    // 5. ルーム退出 / 解散
+    // 6. ルーム退出 / 解散
     if (action === 'leave_room') {
       const room = rooms.get(upperRoomId);
       if (room) {
@@ -189,7 +240,7 @@ export async function POST(req: NextRequest) {
             id: `sys-leave-${now}`,
             from: 'guest',
             timestamp: now,
-            data: { type: 'DISCONNECT' },
+            data: { type: 'LEAVE_ROOM', reason: '相手が退室しました。' },
           });
         }
       }

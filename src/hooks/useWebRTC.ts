@@ -36,7 +36,6 @@ export function useWebRTC() {
   // Pusher 参照
   const pusherRef = useRef<Pusher | null>(null);
   const channelRef = useRef<Channel | null>(null);
-  const isPusherSubscribedRef = useRef<boolean>(false);
   const handshakeIntervalRef = useRef<NodeJS.Timeout | null>(null);
 
   // WebRTC (PeerJS) 参照
@@ -95,6 +94,60 @@ export function useWebRTC() {
     }
   }, []);
 
+  // メッセージ送信関数（外部へも公開）
+  const sendMessage = useCallback((data: ClientMessage | HostMessage) => {
+    if (gameModeRef.current === 'cpu') {
+      return;
+    }
+
+    const currentRole = roleRef.current || 'host';
+    const roomId = currentRoomIdRef.current;
+    if (!roomId) return;
+
+    const msgId = `${currentRole}-${Date.now()}-${Math.random().toString(36).substring(2, 6)}`;
+    const payload = { ...data, _id: msgId, _fromRole: currentRole };
+
+    // 1. WebRTC / local_p2p の場合は DataChannel で直接送信
+    if ((connectionModeRef.current === 'webrtc_online' || connectionModeRef.current === 'local_p2p') && dataConnRef.current && dataConnRef.current.open) {
+      try {
+        dataConnRef.current.send(payload);
+        return;
+      } catch {}
+    }
+
+    // 2. Pusher サーバーサイド API 経由でのブロードキャスト（パブリックチャンネルでも確実に相手へWebSocket配信）
+    if (connectionModeRef.current === 'pusher') {
+      fetch('/api/pusher/send', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          roomId: roomId,
+          event: 'game-event',
+          data: payload,
+          socketId: pusherRef.current?.connection?.socket_id,
+        }),
+      }).catch(() => {});
+    }
+
+    // 3. サーバーリレーへのバックアップ保存（Pusherキー未設定時やパケット抜け時の完全リカバリ）
+    if (data.type === 'PLAYER_TRANSFORM' || data.type === 'MOVE') {
+      const now = Date.now();
+      if (now - lastRelayMoveSentTimeRef.current < 33) return;
+      lastRelayMoveSentTimeRef.current = now;
+    }
+
+    fetch('/api/relay', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        action: 'send_message',
+        roomId: roomId,
+        role: currentRole,
+        data: payload,
+      }),
+    }).catch(() => {});
+  }, []);
+
   // メッセージディスパッチ（重複を排除してリスナーに通知）
   const dispatchMessage = useCallback((data: any, msgId?: string) => {
     if (!data || typeof data !== 'object') return;
@@ -111,14 +164,9 @@ export function useWebRTC() {
     // 1. 切断・退室・タイムアウトメッセージ
     if (data.type === 'DISCONNECT' || data.type === 'LEAVE_ROOM' || data.type === 'ROOM_DISBANDED') {
       clearHandshake();
-      stopRelayPolling();
       if (dataConnRef.current) {
         try { dataConnRef.current.close(); } catch {}
         dataConnRef.current = null;
-      }
-      if (pusherRef.current && channelRef.current) {
-        pusherRef.current.unsubscribe(channelRef.current.name);
-        channelRef.current = null;
       }
       setIsConnected(false);
       setRole(null);
@@ -129,14 +177,9 @@ export function useWebRTC() {
 
     if (data.type === 'TIMEOUT_DISCONNECT') {
       clearHandshake();
-      stopRelayPolling();
       if (dataConnRef.current) {
         try { dataConnRef.current.close(); } catch {}
         dataConnRef.current = null;
-      }
-      if (pusherRef.current && channelRef.current) {
-        pusherRef.current.unsubscribe(channelRef.current.name);
-        channelRef.current = null;
       }
       setIsConnected(false);
       setRole(null);
@@ -157,7 +200,7 @@ export function useWebRTC() {
 
       // 1Pから即座にHOST_ACKを返信して2P側の接続を確定させる
       if (roleRef.current === 'host') {
-        const ackPayload = {
+        sendMessage({
           type: 'HOST_ACK',
           hostName: myInfoRef.current.name,
           config: {
@@ -166,31 +209,7 @@ export function useWebRTC() {
           },
           bombMode: myInfoRef.current.bombMode,
           bombInterval: myInfoRef.current.bombInterval,
-        };
-
-        if (dataConnRef.current && dataConnRef.current.open) {
-          try { dataConnRef.current.send(ackPayload); } catch {}
-        }
-        if (channelRef.current) {
-          try {
-            channelRef.current.trigger('client-HOST_ACK', ackPayload);
-            channelRef.current.trigger('client-game-event', ackPayload);
-          } catch {}
-        }
-
-        const roomId = currentRoomIdRef.current;
-        if (roomId) {
-          fetch('/api/relay', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({
-              action: 'send_message',
-              roomId: roomId,
-              role: 'host',
-              data: ackPayload,
-            }),
-          }).catch(() => {});
-        }
+        });
       }
     }
 
@@ -235,9 +254,9 @@ export function useWebRTC() {
         console.error('Error in message listener:', err);
       }
     });
-  }, [clearHandshake]);
+  }, [clearHandshake, sendMessage]);
 
-  // 高速ポーリングループ（バックアップリレー）
+  // 高速ポーリングループ（バックアップリレーエンジン）
   const startRelayPolling = useCallback((roomId: string, currentRole: 'host' | 'guest') => {
     if (pollingIntervalRef.current) clearInterval(pollingIntervalRef.current);
 
@@ -286,6 +305,7 @@ export function useWebRTC() {
               }
             }
 
+            // ホストが対戦開始した場合、ゲスト側を確実に画面遷移させる
             if (result.room.status === 'playing' && currentRole === 'guest') {
               dispatchMessage({
                 type: 'START_GAME',
@@ -335,61 +355,12 @@ export function useWebRTC() {
     };
   }, [clearHandshake, stopRelayPolling]);
 
-  // メッセージ送信（接続モードに応じた最適経路送信）
-  const sendMessage = useCallback((data: ClientMessage | HostMessage) => {
-    if (gameModeRef.current === 'cpu') {
-      return;
-    }
-
-    const currentRole = roleRef.current || 'host';
-    const roomId = currentRoomIdRef.current;
-    if (!roomId) return;
-
-    const msgId = `${currentRole}-${Date.now()}-${Math.random().toString(36).substring(2, 6)}`;
-    const payload = { ...data, _id: msgId, _fromRole: currentRole };
-
-    // 1. WebRTC / local_p2p の場合は DataChannel で超低遅延直接送信
-    if ((connectionModeRef.current === 'webrtc_online' || connectionModeRef.current === 'local_p2p') && dataConnRef.current && dataConnRef.current.open) {
-      try {
-        dataConnRef.current.send(payload);
-        return;
-      } catch {}
-    }
-
-    // 2. Pusher 直接送信（Pusherモード時）
-    if (channelRef.current) {
-      try {
-        channelRef.current.trigger('client-game-event', payload);
-        if (data.type === 'CLIENT_JOINED') channelRef.current.trigger('client-CLIENT_JOINED', payload);
-        if (data.type === 'HOST_ACK') channelRef.current.trigger('client-HOST_ACK', payload);
-      } catch {}
-    }
-
-    // 3. サーバーリレーへの確実な送信
-    if (data.type === 'PLAYER_TRANSFORM' || data.type === 'MOVE') {
-      const now = Date.now();
-      if (now - lastRelayMoveSentTimeRef.current < 30) return;
-      lastRelayMoveSentTimeRef.current = now;
-    }
-
-    fetch('/api/relay', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        action: 'send_message',
-        roomId: roomId,
-        role: currentRole,
-        data: payload,
-      }),
-    }).catch(() => {});
-  }, []);
-
   // WebRTC (PeerJS) 初期化ヘルパー
   const initPeerJS = useCallback(async (customId?: string, isLocalOnly?: boolean): Promise<any> => {
     const { default: Peer } = await import('peerjs');
     return new Promise((resolve) => {
       const iceServers = isLocalOnly
-        ? [] // ローカルP2Pモード: STUNなしで直接LAN/テザリング内接続
+        ? []
         : [
             { urls: 'stun:stun.l.google.com:19302' },
             { urls: 'stun:global.stun.twilio.com:3478' },
@@ -458,16 +429,12 @@ export function useWebRTC() {
       }
     }
 
-    // B. Pusher モードの場合
+    // B. Pusher チャンネル購読
     if (pusherRef.current) {
       try {
         const channelName = `room-${roomId.toUpperCase()}`;
         const channel = pusherRef.current.subscribe(channelName);
         channelRef.current = channel;
-
-        channel.bind('pusher:subscription_succeeded', () => {
-          isPusherSubscribedRef.current = true;
-        });
 
         const handleIncoming = (data: any) => {
           if (data && data._fromRole !== 'host') {
@@ -476,9 +443,6 @@ export function useWebRTC() {
         };
 
         channel.bind('game-event', handleIncoming);
-        channel.bind('client-game-event', handleIncoming);
-        channel.bind('client-CLIENT_JOINED', handleIncoming);
-        channel.bind('client-HOST_ACK', handleIncoming);
       } catch {}
     }
 
@@ -557,58 +521,12 @@ export function useWebRTC() {
       }
     }
 
-    // B. Pusher モードの場合 (Pusherチャネル購読 ＆ ハンドシェイクリトライ)
+    // B. Pusher チャンネル購読
     if (pusherRef.current) {
       try {
         const channelName = `room-${cleanHostId}`;
         const channel = pusherRef.current.subscribe(channelName);
         channelRef.current = channel;
-
-        channel.bind('pusher:subscription_succeeded', () => {
-          isPusherSubscribedRef.current = true;
-
-          // 2P (Guest): 購読完了後、1秒おきに最大10回 client-CLIENT_JOINED を送信
-          let attempts = 0;
-          const maxAttempts = 10;
-
-          const sendJoinHandshake = () => {
-            attempts++;
-            setConnectingStatus(`ホストと同期中... (${attempts}/${maxAttempts})`);
-
-            const joinPayload = {
-              type: 'CLIENT_JOINED',
-              guestName: myInfoRef.current.name,
-              name: myInfoRef.current.name,
-              bombMode: myInfoRef.current.bombMode,
-              bombInterval: myInfoRef.current.bombInterval,
-              _fromRole: 'guest',
-              _id: `join-${Date.now()}-${attempts}`,
-            };
-
-            try {
-              channel.trigger('client-CLIENT_JOINED', joinPayload);
-              channel.trigger('client-game-event', joinPayload);
-            } catch {}
-
-            fetch('/api/relay', {
-              method: 'POST',
-              headers: { 'Content-Type': 'application/json' },
-              body: JSON.stringify({
-                action: 'send_message',
-                roomId: cleanHostId,
-                role: 'guest',
-                data: joinPayload,
-              }),
-            }).catch(() => {});
-
-            if (attempts >= maxAttempts) {
-              clearHandshake();
-            }
-          };
-
-          sendJoinHandshake();
-          handshakeIntervalRef.current = setInterval(sendJoinHandshake, 1000);
-        });
 
         const handleIncoming = (data: any) => {
           if (data && data._fromRole !== 'guest') {
@@ -617,14 +535,11 @@ export function useWebRTC() {
         };
 
         channel.bind('game-event', handleIncoming);
-        channel.bind('client-game-event', handleIncoming);
-        channel.bind('client-HOST_ACK', handleIncoming);
-        channel.bind('client-CLIENT_JOINED', handleIncoming);
       } catch {}
     }
 
+    // サーバーリレーでルーム存在確認＆参加
     try {
-      // サーバーリレーでルーム存在確認＆参加
       const res = await fetch('/api/relay', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
@@ -654,19 +569,38 @@ export function useWebRTC() {
           myInfoRef.current.bombInterval = result.room.bombInterval;
         }
         startRelayPolling(cleanHostId, 'guest');
+
+        // ホストへ参加通知を送信（リトライ送信で確実に届ける）
+        let attempts = 0;
+        const maxAttempts = 5;
+        const sendJoin = () => {
+          attempts++;
+          sendMessage({
+            type: 'CLIENT_JOINED',
+            guestName: myInfoRef.current.name,
+            name: myInfoRef.current.name,
+            bombMode: myInfoRef.current.bombMode,
+            bombInterval: myInfoRef.current.bombInterval,
+          });
+          if (attempts >= maxAttempts) {
+            clearHandshake();
+          }
+        };
+        sendJoin();
+        handshakeIntervalRef.current = setInterval(sendJoin, 1000);
       } else {
-        if (mode === 'pusher') {
-          setIsConnecting(false);
-          setConnectingStatus('');
-          setRole(null);
-          roleRef.current = null;
-          setConnectionError('部屋が見つかりませんでした。入力したIDに間違いがないか確認してください。');
-        }
+        setIsConnecting(false);
+        setConnectingStatus('');
+        setRole(null);
+        roleRef.current = null;
+        setConnectionError('部屋が見つかりませんでした。入力したIDに間違いがないか確認してください。');
       }
     } catch {
-      // fallback
+      setIsConnecting(false);
+      setConnectingStatus('');
+      setConnectionError('接続エラーが発生しました。ネットワーク環境をご確認ください。');
     }
-  }, [startRelayPolling, stopRelayPolling, dispatchMessage, initPeerJS, clearHandshake, isConnected]);
+  }, [startRelayPolling, stopRelayPolling, dispatchMessage, initPeerJS, clearHandshake, isConnected, sendMessage]);
 
   const setConnectionMode = useCallback((mode: ConnectionMode) => {
     setConnectionModeState(mode);
@@ -705,14 +639,7 @@ export function useWebRTC() {
       bombInterval: myInfoRef.current.bombInterval,
     };
 
-    if (dataConnRef.current && dataConnRef.current.open) {
-      try { dataConnRef.current.send(startPayload); } catch {}
-    }
-
-    if (channelRef.current) {
-      try { channelRef.current.trigger('client-game-event', startPayload); } catch {}
-    }
-
+    // 1. サーバーリレーの状態を playing に更新
     if (gameModeRef.current === 'online' && roomId) {
       fetch('/api/relay', {
         method: 'POST',
@@ -729,6 +656,7 @@ export function useWebRTC() {
       }).catch(() => {});
     }
 
+    // 2. Pusher / WebRTC 経由で相手に START_GAME メッセージを送信
     sendMessage(startPayload);
   }, [peerId, sendMessage]);
 
@@ -805,16 +733,7 @@ export function useWebRTC() {
       reason: reason || (currentRole === 'host' ? 'ホストが部屋を解散しました。' : '相手が退室しました。'),
     };
 
-    if (dataConnRef.current && dataConnRef.current.open) {
-      try { dataConnRef.current.send(payload); } catch {}
-    }
-
-    if (channelRef.current) {
-      try {
-        channelRef.current.trigger('client-LEAVE_ROOM', payload);
-        channelRef.current.trigger('client-game-event', payload);
-      } catch {}
-    }
+    sendMessage(payload as any);
 
     const roomId = currentRoomIdRef.current;
     if (roomId && currentRole && gameModeRef.current === 'online') {
@@ -830,7 +749,7 @@ export function useWebRTC() {
     }
 
     disconnect();
-  }, [disconnect]);
+  }, [disconnect, sendMessage]);
 
   const onMessage = useCallback((callback: (data: any) => void) => {
     listenersRef.current.add(callback);
