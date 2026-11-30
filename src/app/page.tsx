@@ -19,6 +19,7 @@ export default function HomePage() {
     peerId,
     isConnected,
     isConnecting,
+    isRoomReady,
     connectingStatus,
     connectionError,
     setConnectionError,
@@ -65,9 +66,17 @@ export default function HomePage() {
   // 退出 / キャンセル（初期画面へ戻る）
   const handleLeaveRoom = () => {
     leaveRoom(role === 'host' ? 'ホストが部屋を解散しました。' : '相手が部屋を退出しました。');
+    setConnectionError(null);
     setIsHostCreated(false);
     setInputHostId('');
   };
+
+  // エラー発生時はホスト作成状態をリセット
+  useEffect(() => {
+    if (connectionError) {
+      setIsHostCreated(false);
+    }
+  }, [connectionError]);
 
   // ホストが「対戦を開始する」を押した時
   const handleStartGame = () => {
@@ -155,13 +164,15 @@ export default function HomePage() {
               </div>
             </div>
             <div className="flex gap-2 pt-1">
-              <button
-                type="button"
-                onClick={handleJoinRoom}
-                className="flex-1 py-2.5 bg-red-700 hover:bg-red-600 font-bold rounded-xl shadow transition active:scale-95 text-center text-xs text-white"
-              >
-                🔄 もう一度試す
-              </button>
+              {inputHostId.trim() && (
+                <button
+                  type="button"
+                  onClick={handleJoinRoom}
+                  className="flex-1 py-2.5 bg-red-700 hover:bg-red-600 font-bold rounded-xl shadow transition active:scale-95 text-center text-xs text-white"
+                >
+                  🔄 もう一度試す
+                </button>
+              )}
               <button
                 type="button"
                 onClick={handleLeaveRoom}
@@ -313,6 +324,11 @@ export default function HomePage() {
                 placeholder="相手のルームIDを入力"
                 value={inputHostId}
                 onChange={(e) => setInputHostId(e.target.value.toUpperCase())}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter' && inputHostId.trim()) {
+                    handleJoinRoom();
+                  }
+                }}
                 className="w-full px-4 py-2.5 bg-gray-800 border border-gray-700 rounded-xl text-center text-base font-mono uppercase focus:outline-none focus:border-emerald-500 focus:ring-1 focus:ring-emerald-500 transition"
               />
               <button
@@ -341,9 +357,17 @@ export default function HomePage() {
               <div className="p-3 bg-gray-800/80 rounded-xl border border-gray-700">
                 <p className="text-xs text-gray-400 mb-1">相手に伝える ルームID:</p>
                 <p className="text-2xl font-mono font-black text-blue-400 tracking-wider select-all break-all">
-                  {peerId ? peerId : <span className="text-amber-400 text-lg font-bold animate-pulse">ID登録中...</span>}
+                  {isRoomReady && peerId ? (
+                    peerId
+                  ) : (
+                    <span className="text-amber-400 text-lg font-bold animate-pulse">部屋を準備中...</span>
+                  )}
                 </p>
-                <p className="text-[10px] text-gray-500 mt-1">この4文字のIDを相手に伝えて参加してもらってください</p>
+                <p className="text-[10px] text-gray-500 mt-1">
+                  {isRoomReady
+                    ? 'この4文字のIDを相手に伝えて参加してもらってください'
+                    : 'サーバーに接続しています。しばらくお待ちください...'}
+                </p>
               </div>
             )}
 

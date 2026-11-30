@@ -16,6 +16,8 @@ interface WebRTCContextType {
   peerId: string;
   isConnected: boolean;
   isConnecting: boolean;
+  isRoomReady: boolean;
+  isP2PActive: boolean;
   connectingStatus: string;
   connectionError: string | null;
   setConnectionError: (err: string | null) => void;

@@ -10,7 +10,7 @@ import InfoModal from '@/components/InfoModal';
 
 export default function GamePage() {
   const router = useRouter();
-  const { role, isConnected, isCpuMode, playerName, bombMode, bombInterval, onMessage } = useWebRTCContext();
+  const { role, isConnected, isP2PActive, isCpuMode, playerName, bombMode, bombInterval, onMessage } = useWebRTCContext();
   const canvasRef = useRef<GameCanvasHandle>(null);
   const hasEnteredRef = useRef<boolean>(false);
 
@@ -34,7 +34,10 @@ export default function GamePage() {
 
   // バーチャルパッド操作ハンドラ
   const handlePadMove = useCallback((vector: { x: number; y: number; active: boolean }) => {
-    if (!vector.active) return;
+    if (!vector.active) {
+      canvasRef.current?.handleMoveInput({ x: 0, y: 0 });
+      return;
+    }
     canvasRef.current?.handleMoveInput({ x: vector.x, y: vector.y });
   }, []);
 
@@ -51,9 +54,22 @@ export default function GamePage() {
       {/* ヘッダー */}
       <header className="w-full max-w-md flex items-center justify-between py-2 px-3 bg-gray-900/70 border border-gray-800 rounded-xl shrink-0">
         <div>
-          <h1 className="text-base font-black text-transparent bg-clip-text bg-gradient-to-r from-blue-400 to-red-400 leading-tight">
-            BOMB BATTLE 2D
-          </h1>
+          <div className="flex items-center gap-2">
+            <h1 className="text-base font-black text-transparent bg-clip-text bg-gradient-to-r from-blue-400 to-red-400 leading-tight">
+              BOMB BATTLE 2D
+            </h1>
+            {!isCpuMode && (
+              <span
+                className={`text-[9px] font-bold px-1.5 py-0.2 rounded border ${
+                  isP2PActive
+                    ? 'bg-emerald-950/70 text-emerald-300 border-emerald-500/40'
+                    : 'bg-blue-950/70 text-blue-300 border-blue-500/40'
+                }`}
+              >
+                {isP2PActive ? '⚡ P2P (ディレイ同期)' : '🌐 Cloud (ディレイ同期)'}
+              </span>
+            )}
+          </div>
           <p className="text-[11px] text-gray-400 flex items-center gap-1.5">
             <span>{isHost ? '👑 1P (Host)' : '⚔️ 2P (Guest)'}:</span>
             <span className="font-bold text-white truncate max-w-[100px]">{playerName}</span>
