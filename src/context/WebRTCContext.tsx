@@ -3,7 +3,14 @@
 
 import React, { createContext, useContext } from 'react';
 import { useWebRTC } from '@/hooks/useWebRTC';
-import { Vector2D, ClientMessage, HostMessage, BombMode, GameMode, ConnectionMode } from '@/types/game';
+import {
+  ClientMessage,
+  HostMessage,
+  BombMode,
+  GameMode,
+  ConnectionMode,
+  ServerConnectionStatus,
+} from '@/types/game';
 
 interface WebRTCContextType {
   connectionMode: ConnectionMode;
@@ -14,6 +21,9 @@ interface WebRTCContextType {
   startCpuGame: () => void;
   startGame: () => void;
   peerId: string;
+  roomId: string;
+  inRoom: boolean;
+  serverStatus: ServerConnectionStatus;
   isConnected: boolean;
   isConnecting: boolean;
   isRoomReady: boolean;
@@ -21,6 +31,8 @@ interface WebRTCContextType {
   connectingStatus: string;
   connectionError: string | null;
   setConnectionError: (err: string | null) => void;
+  lobbyNotice: string | null;
+  setLobbyNotice: (msg: string | null) => void;
   role: 'host' | 'guest' | null;
   playerName: string;
   setPlayerName: (name: string) => void;
@@ -33,6 +45,7 @@ interface WebRTCContextType {
   opponentBombInterval: number;
   startHosting: () => void;
   connectToHost: (hostId: string) => void;
+  returnToLobby: (reason?: string) => void;
   disconnect: () => void;
   leaveRoom: (reason?: string) => void;
   sendMessage: (data: ClientMessage | HostMessage) => void;
@@ -44,11 +57,7 @@ const WebRTCContext = createContext<WebRTCContextType | null>(null);
 export function WebRTCProvider({ children }: { children: React.ReactNode }) {
   const webrtc = useWebRTC();
 
-  return (
-    <WebRTCContext.Provider value={webrtc}>
-      {children}
-    </WebRTCContext.Provider>
-  );
+  return <WebRTCContext.Provider value={webrtc}>{children}</WebRTCContext.Provider>;
 }
 
 export function useWebRTCContext() {

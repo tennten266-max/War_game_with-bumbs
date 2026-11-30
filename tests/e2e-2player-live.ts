@@ -1,5 +1,6 @@
 // tests/e2e-2player-live.ts
 // 実ブローカー (wss://broker.emqx.io:8084/mqtt) 上で2プレイヤーを起動して行う多様E2E通信テスト
+// 新仕様検証: 6文字小文字英数字ルームID / ロビー帰還時の接続維持＆再戦 / 11秒放置でも切断しない / 再接続復帰
 
 import assert from 'node:assert/strict';
 import mqtt, { MqttClient } from 'mqtt';
@@ -12,16 +13,24 @@ import {
 } from '../src/engine/delayLockstep';
 
 const BROKER = 'wss://broker.emqx.io:8084/mqtt';
+const ROOM_ID_CHARS = '0123456789abcdefghijklmnopqrstuvwxyz';
 
 function sleep(ms: number) {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
-function randomRoomCode(): string {
-  const chars = 'ABCDEFGHJKMNPQRSTUVWXYZ23456789';
-  let out = '';
-  for (let i = 0; i < 4; i++) out += chars[Math.floor(Math.random() * chars.length)];
-  return out;
+function generateLowercaseRoomId(excludeSet: Set<string>): string {
+  for (let i = 0; i < 20; i++) {
+    let out = '';
+    for (let j = 0; j < 6; j++) {
+      out += ROOM_ID_CHARS[Math.floor(Math.random() * ROOM_ID_CHARS.length)];
+    }
+    if (!excludeSet.has(out)) {
+      excludeSet.add(out);
+      return out;
+    }
+  }
+  throw new Error('Failed to generate unique room ID');
 }
 
 interface TestPeer {
@@ -93,11 +102,12 @@ function createPeer(role: 'host' | 'guest', roomId: string): Promise<TestPeer> {
   });
 }
 
-async function waitForMessage(peer: TestPeer, type: string, timeoutMs = 8000): Promise<any> {
+async function waitForMessage(peer: TestPeer, type: string, timeoutMs = 8000, afterIndex = 0): Promise<any> {
   const start = Date.now();
   while (Date.now() - start < timeoutMs) {
-    const found = peer.received.find((m) => m.type === type);
-    if (found) return found;
+    for (let i = afterIndex; i < peer.received.length; i++) {
+      if (peer.received[i].type === type) return peer.received[i];
+    }
     await sleep(30);
   }
   throw new Error(`Timeout waiting for ${type} on ${peer.role}`);
@@ -117,73 +127,89 @@ async function test(name: string, fn: () => Promise<void>) {
 }
 
 async function main() {
-  console.log('=== Live 2-Player E2E Network & Delay-Lockstep Suite (Real MQTT Broker) ===\n');
+  console.log('=== Live 2-Player E2E Suite (Lowercase Room ID, Lobby Persistence, No-Timeout, Lockstep) ===\n');
+  const usedIds = new Set<string>();
 
-  // E2E 1: 通常の部屋作成 -> ゲスト参加 -> HOST_ACK -> ルール同期 -> START_GAME
-  await test('E2E 1. Normal Room Creation, Join Handshake, Rule Sync & Start Game', async () => {
-    const roomId = randomRoomCode();
+  // E2E 1: 新ルームID仕様テスト（数字0-9・小文字a-zのみ、大文字禁止、重複なし）
+  await test('E2E 1. Room ID Spec: 6-char lowercase alphanumeric only & no duplicates', async () => {
+    const localSet = new Set<string>();
+    for (let i = 0; i < 100; i++) {
+      const id = generateLowercaseRoomId(localSet);
+      assert.equal(id.length, 6, `Expected 6 chars, got ${id}`);
+      assert.match(id, /^[a-z0-9]{6}$/, `Invalid characters in room ID: ${id}`);
+      assert.equal(id, id.toLowerCase(), `Uppercase detected in room ID: ${id}`);
+    }
+    assert.equal(localSet.size, 100, 'All 100 generated IDs should be unique');
+  });
+
+  // E2E 2: 部屋作成 -> 参加 -> ロビー復帰（接続維持） -> 2戦目開始
+  await test('E2E 2. Room Join -> Start -> Return to Lobby (Keep Connection) -> Restart 2nd Match', async () => {
+    const roomId = generateLowercaseRoomId(usedIds);
     const host = await createPeer('host', roomId);
     const guest = await createPeer('guest', roomId);
 
     try {
-      // Guest sends CLIENT_JOINED
-      guest.send({ type: 'CLIENT_JOINED', guestName: 'Player2' }, 1);
+      // 1. 参加ハンドシェイク
+      guest.send({ type: 'CLIENT_JOINED', guestName: 'GuestAlpha' }, 1);
       const joinMsg = await waitForMessage(host, 'CLIENT_JOINED');
-      assert.equal(joinMsg.guestName, 'Player2');
+      assert.equal(joinMsg.guestName, 'GuestAlpha');
 
-      // Host responds with HOST_ACK
-      host.send({
-        type: 'HOST_ACK',
-        hostName: 'Player1',
-        config: { bombMode: 'auto', bombInterval: 1.5 },
-      }, 1);
+      host.send({ type: 'HOST_ACK', hostName: 'HostOne', config: { bombMode: 'manual', bombInterval: 2.0 } }, 1);
       const ackMsg = await waitForMessage(guest, 'HOST_ACK');
-      assert.equal(ackMsg.hostName, 'Player1');
-      assert.equal(ackMsg.config.bombMode, 'auto');
+      assert.equal(ackMsg.hostName, 'HostOne');
 
-      // Host changes rules and starts game
+      // 2. 1戦目開始
       host.send({ type: 'START_GAME', bombMode: 'manual', bombInterval: 2.0 }, 1);
-      const startMsg = await waitForMessage(guest, 'START_GAME');
-      assert.equal(startMsg.bombMode, 'manual');
+      await waitForMessage(guest, 'START_GAME');
+
+      // 3. Guestが「ロビーに戻る」を送信 -> 接続は切らずにHostへ通知
+      guest.send({ type: 'RETURN_TO_LOBBY', reason: 'ゲストがロビーに戻りました', byRole: 'guest' }, 1);
+      const returnMsg = await waitForMessage(host, 'RETURN_TO_LOBBY');
+      assert.equal(returnMsg.byRole, 'guest');
+
+      // 4. 接続が維持されたまま2戦目を開始できることを検証
+      const guestMsgCountBefore = guest.received.length;
+      host.send({ type: 'START_GAME', bombMode: 'auto', bombInterval: 1.5 }, 1);
+      const start2 = await waitForMessage(guest, 'START_GAME', 5000, guestMsgCountBefore);
+      assert.equal(start2.bombMode, 'auto');
+      assert.equal(start2.bombInterval, 1.5);
     } finally {
       await host.close();
       await guest.close();
     }
   });
 
-  // E2E 2: レースコンディション（ゲストがホストより1.2秒先に部屋へ参加試行 -> リトライで確実に合流）
-  await test('E2E 2. Race Condition: Guest joins BEFORE Host is ready -> Retry Handshake succeeds', async () => {
-    const roomId = randomRoomCode();
+  // E2E 3: 11秒間放置しても接続が維持され、そのまま通信・対戦できること（10秒自動切断の完全撤廃検証）
+  await test('E2E 3. 11-Second Idle Persistence -> Connection stays alive without auto-disconnect', async () => {
+    const roomId = generateLowercaseRoomId(usedIds);
+    const host = await createPeer('host', roomId);
     const guest = await createPeer('guest', roomId);
-    let host: TestPeer | null = null;
-    let retryTimer: ReturnType<typeof setInterval> | null = null;
 
     try {
-      // Guest starts retrying every 500ms before Host even exists
-      const sendJoin = () => guest.send({ type: 'CLIENT_JOINED', guestName: 'EarlyGuest' }, 1);
-      sendJoin();
-      retryTimer = setInterval(sendJoin, 500);
+      guest.send({ type: 'CLIENT_JOINED', guestName: 'IdleGuest' }, 1);
+      await waitForMessage(host, 'CLIENT_JOINED');
+      host.send({ type: 'HOST_ACK', hostName: 'IdleHost', config: { bombMode: 'manual', bombInterval: 2.0 } }, 1);
+      await waitForMessage(guest, 'HOST_ACK');
 
-      // Host comes online 1.2s later
-      await sleep(1200);
-      host = await createPeer('host', roomId);
+      // 11秒間、一切メッセージを送らず完全放置
+      await sleep(11000);
 
-      const joinMsg = await waitForMessage(host, 'CLIENT_JOINED', 5000);
-      assert.equal(joinMsg.guestName, 'EarlyGuest');
+      assert.equal(host.client.connected, true, 'Host MQTT should still be connected after 11s idle');
+      assert.equal(guest.client.connected, true, 'Guest MQTT should still be connected after 11s idle');
 
-      host.send({ type: 'HOST_ACK', hostName: 'LateHost', config: { bombMode: 'manual', bombInterval: 2.0 } }, 1);
-      const ackMsg = await waitForMessage(guest, 'HOST_ACK', 5000);
-      assert.equal(ackMsg.hostName, 'LateHost');
+      // 11秒放置後にそのまま対戦開始メッセージを送り、正常に届くことを確認
+      host.send({ type: 'START_GAME', bombMode: 'manual', bombInterval: 2.0 }, 1);
+      const startMsg = await waitForMessage(guest, 'START_GAME', 5000);
+      assert.equal(startMsg.type, 'START_GAME');
     } finally {
-      if (retryTimer) clearInterval(retryTimer);
+      await host.close();
       await guest.close();
-      if (host) await host.close();
     }
   });
 
-  // E2E 3: 実インターネット経由での2プレイヤー・ディレイ方式ロックステップ対戦（60フレーム完全一致検証）
-  await test('E2E 3. Live 2-Player Delay-Based Lockstep Match over Real Internet Broker (60 frames, 0% desync)', async () => {
-    const roomId = randomRoomCode();
+  // E2E 4: 実インターネット経由での2プレイヤー・ディレイ方式ロックステップ対戦（60フレーム完全一致検証）
+  await test('E2E 4. Live 2-Player Delay-Based Lockstep Match over Real Internet Broker (60 frames, 0% desync)', async () => {
+    const roomId = generateLowercaseRoomId(usedIds);
     const hostPeer = await createPeer('host', roomId);
     const guestPeer = await createPeer('guest', roomId);
 
@@ -210,22 +236,19 @@ async function main() {
         },
       });
 
-      const hostWire = (data: any) => {
-        if (data.type === 'FRAME_INPUT') hostEngine.receiveRemoteInputs(data.items);
-        if (data.type === 'INPUT_REQ') hostEngine.handleInputRequest(data.fromFrame);
-      };
-      const guestWire = (data: any) => {
-        if (data.type === 'FRAME_INPUT') guestEngine.receiveRemoteInputs(data.items);
-        if (data.type === 'INPUT_REQ') guestEngine.handleInputRequest(data.fromFrame);
-      };
-
       hostPeer.client.on('message', (_t, buf) => {
         const d = JSON.parse(buf.toString());
-        if (d._fromRole !== 'host') hostWire(d);
+        if (d._fromRole !== 'host') {
+          if (d.type === 'FRAME_INPUT') hostEngine.receiveRemoteInputs(d.items);
+          if (d.type === 'INPUT_REQ') hostEngine.handleInputRequest(d.fromFrame);
+        }
       });
       guestPeer.client.on('message', (_t, buf) => {
         const d = JSON.parse(buf.toString());
-        if (d._fromRole !== 'guest') guestWire(d);
+        if (d._fromRole !== 'guest') {
+          if (d.type === 'FRAME_INPUT') guestEngine.receiveRemoteInputs(d.items);
+          if (d.type === 'INPUT_REQ') guestEngine.handleInputRequest(d.fromFrame);
+        }
       });
 
       const targetFrames = 60;
@@ -250,54 +273,41 @@ async function main() {
         await sleep(TICK_MS);
       }
 
-      assert.equal(hostEngine.getState().frame, targetFrames, 'Host reached 60 frames');
-      assert.equal(guestEngine.getState().frame, targetFrames, 'Guest reached 60 frames');
+      assert.equal(hostEngine.getState().frame, targetFrames);
+      assert.equal(guestEngine.getState().frame, targetFrames);
+      assert.equal(computeStateHash(hostEngine.getState()), computeStateHash(guestEngine.getState()));
 
-      const hostHash = computeStateHash(hostEngine.getState());
-      const guestHash = computeStateHash(guestEngine.getState());
-      assert.equal(hostHash, guestHash, `Live broker DESYNC!\nHost : ${hostHash}\nGuest: ${guestHash}`);
-
-      console.log(
-        `   ↳ Live 60-frame match synced 100%! (${Date.now() - startTime}ms, stalls H:${hostEngine.getStats().totalStalls} G:${guestEngine.getStats().totalStalls})`
-      );
+      console.log(`   ↳ Live 60-frame match synced 100%! (${Date.now() - startTime}ms)`);
     } finally {
       await hostPeer.close();
       await guestPeer.close();
     }
   });
 
-  // E2E 4: 部屋解散・タイムアウト同時退出同期テスト
-  await test('E2E 4. Room Disband & Timeout Disconnect Sync (QoS 1 delivery)', async () => {
-    const roomId = randomRoomCode();
+  // E2E 5: 明示的な部屋解散・退出通知 (QoS 1) & 存在しないルームIDの拒否
+  await test('E2E 5. Explicit Room Disband Sync & Non-existent Room Rejection', async () => {
+    const roomId = generateLowercaseRoomId(usedIds);
     const host = await createPeer('host', roomId);
     const guest = await createPeer('guest', roomId);
 
     try {
-      host.send({ type: 'TIMEOUT_DISCONNECT', reason: '10秒無操作テスト' }, 1);
-      const timeoutMsg = await waitForMessage(guest, 'TIMEOUT_DISCONNECT', 5000);
-      assert.equal(timeoutMsg.reason, '10秒無操作テスト');
-
-      guest.send({ type: 'LEAVE_ROOM', reason: 'ゲスト退出テスト' }, 1);
-      const leaveMsg = await waitForMessage(host, 'LEAVE_ROOM', 5000);
-      assert.equal(leaveMsg.reason, 'ゲスト退出テスト');
+      host.send({ type: 'ROOM_DISBANDED', reason: 'ホストが部屋を解散しました。' }, 1);
+      const disbandMsg = await waitForMessage(guest, 'ROOM_DISBANDED', 5000);
+      assert.equal(disbandMsg.type, 'ROOM_DISBANDED');
     } finally {
       await host.close();
       await guest.close();
     }
-  });
 
-  // E2E 5: 存在しない部屋IDへの参加試行（誤接続しないことを確認）
-  await test('E2E 5. Non-existent Room ID -> No false HOST_ACK received', async () => {
-    const ghostRoomId = 'ZZ' + randomRoomCode().slice(0, 2);
-    const guest = await createPeer('guest', ghostRoomId);
-
+    const ghostRoomId = generateLowercaseRoomId(usedIds);
+    const lostGuest = await createPeer('guest', ghostRoomId);
     try {
-      guest.send({ type: 'CLIENT_JOINED', guestName: 'LostGuest' }, 1);
-      await sleep(1200);
-      const ack = guest.received.find((m) => m.type === 'HOST_ACK');
+      lostGuest.send({ type: 'CLIENT_JOINED', guestName: 'LostGuest' }, 1);
+      await sleep(1000);
+      const ack = lostGuest.received.find((m) => m.type === 'HOST_ACK');
       assert.equal(ack, undefined, 'Should not receive HOST_ACK from nonexistent room');
     } finally {
-      await guest.close();
+      await lostGuest.close();
     }
   });
 

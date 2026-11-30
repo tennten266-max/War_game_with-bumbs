@@ -3,7 +3,15 @@
 
 import { useEffect, useRef, useState, useCallback } from 'react';
 import mqtt, { MqttClient } from 'mqtt';
-import { ClientMessage, HostMessage, BombMode, GameMessage, GameMode, ConnectionMode } from '@/types/game';
+import {
+  ClientMessage,
+  HostMessage,
+  BombMode,
+  GameMessage,
+  GameMode,
+  ConnectionMode,
+  ServerConnectionStatus,
+} from '@/types/game';
 
 // 高信頼・認証不要・全端末対応の公開 WebSocket ブローカー（自動フェイルオーバー対応）
 const BROKERS = [
@@ -11,15 +19,25 @@ const BROKERS = [
   'wss://test.mosquitto.org:8081',
 ];
 
-// 読み間違いやすい文字 (0, O, 1, I, L) を除外したルームID文字セット
-const ROOM_ID_CHARS = 'ABCDEFGHJKMNPQRSTUVWXYZ23456789';
+// ルームID仕様: 数字(0〜9) + 小文字アルファベット(a〜z) のみ・6文字
+export const ROOM_ID_CHARS = '0123456789abcdefghijklmnopqrstuvwxyz';
+export const ROOM_ID_LENGTH = 6;
 
-function generateRoomId(): string {
-  let id = '';
-  for (let i = 0; i < 4; i++) {
-    id += ROOM_ID_CHARS[Math.floor(Math.random() * ROOM_ID_CHARS.length)];
+export function generateRoomId(excludeSet?: Set<string>): string {
+  for (let attempt = 0; attempt < 20; attempt++) {
+    let id = '';
+    for (let i = 0; i < ROOM_ID_LENGTH; i++) {
+      id += ROOM_ID_CHARS[Math.floor(Math.random() * ROOM_ID_CHARS.length)];
+    }
+    if (!excludeSet || !excludeSet.has(id)) {
+      return id;
+    }
   }
-  return id;
+  return Math.random().toString(36).substring(2, 2 + ROOM_ID_LENGTH).padEnd(ROOM_ID_LENGTH, '0');
+}
+
+export function normalizeRoomId(raw: string): string {
+  return raw.toLowerCase().replace(/[^a-z0-9]/g, '').trim();
 }
 
 // WebRTC STUNサーバー設定（Google公開STUN）
@@ -35,12 +53,13 @@ const RTC_CONFIG: RTCConfiguration = {
 const CRITICAL_MESSAGE_TYPES = new Set([
   'CLIENT_JOINED',
   'HOST_ACK',
+  'PEER_REJOIN',
   'START_GAME',
   'ROOM_SETTINGS',
   'HOST_CONFIG',
+  'RETURN_TO_LOBBY',
   'LEAVE_ROOM',
   'ROOM_DISBANDED',
-  'TIMEOUT_DISCONNECT',
   'DISCONNECT',
   'RETRY',
   'SYNC_RESET',
@@ -50,12 +69,16 @@ export function useWebRTC() {
   const [connectionMode] = useState<ConnectionMode>('pusher');
   const [gameMode, setGameModeState] = useState<GameMode>('online');
   const [peerId, setPeerId] = useState<string>('');
+  const [roomId, setRoomId] = useState<string>('');
+  const [inRoom, setInRoom] = useState<boolean>(false);
+  const [serverStatus, setServerStatus] = useState<ServerConnectionStatus>('idle');
   const [isConnected, setIsConnected] = useState<boolean>(false);
   const [isConnecting, setIsConnecting] = useState<boolean>(false);
   const [isRoomReady, setIsRoomReady] = useState<boolean>(false);
   const [isP2PActive, setIsP2PActive] = useState<boolean>(false);
   const [connectingStatus, setConnectingStatus] = useState<string>('');
   const [connectionError, setConnectionError] = useState<string | null>(null);
+  const [lobbyNotice, setLobbyNotice] = useState<string | null>(null);
   const [role, setRole] = useState<'host' | 'guest' | null>(null);
 
   // プレイヤー設定
@@ -69,8 +92,10 @@ export function useWebRTC() {
 
   const gameModeRef = useRef<GameMode>('online');
   const roleRef = useRef<'host' | 'guest' | null>(null);
+  const inRoomRef = useRef<boolean>(false);
   const isConnectedRef = useRef<boolean>(false);
   const currentRoomIdRef = useRef<string>('');
+  const usedRoomIdsRef = useRef<Set<string>>(new Set());
   const listenersRef = useRef<Set<(data: any) => void>>(new Set());
 
   // MQTT クライアント参照
@@ -108,6 +133,11 @@ export function useWebRTC() {
     setIsConnected(val);
   }, []);
 
+  const setInRoomState = useCallback((val: boolean) => {
+    inRoomRef.current = val;
+    setInRoom(val);
+  }, []);
+
   const clearTimers = useCallback(() => {
     if (handshakeIntervalRef.current) {
       clearInterval(handshakeIntervalRef.current);
@@ -138,11 +168,11 @@ export function useWebRTC() {
     setIsP2PActive(false);
   }, []);
 
-  // 初回マウント時にlocalStorageから設定を読み込み & 初期ルームID生成
+  // 初回マウント時にlocalStorageから設定を読み込み & ブラウザのonline/offline検知を設定
   useEffect(() => {
-    const initialId = generateRoomId();
+    const initialId = generateRoomId(usedRoomIdsRef.current);
+    usedRoomIdsRef.current.add(initialId);
     setPeerId(initialId);
-    currentRoomIdRef.current = initialId;
 
     try {
       const savedName = localStorage.getItem('tank_game_player_name');
@@ -165,7 +195,35 @@ export function useWebRTC() {
       }
     } catch {}
 
+    const handleOffline = () => {
+      if (inRoomRef.current && gameModeRef.current === 'online') {
+        setServerStatus('disconnected');
+        setConnectingStatus('ネットワークが切断されました。復帰を待っています...');
+      }
+    };
+
+    const handleOnline = () => {
+      if (inRoomRef.current && gameModeRef.current === 'online') {
+        setServerStatus('reconnecting');
+        setConnectingStatus('再接続しています...');
+        if (mqttClientRef.current && !mqttClientRef.current.connected) {
+          try {
+            mqttClientRef.current.reconnect();
+          } catch {}
+        }
+      }
+    };
+
+    if (typeof window !== 'undefined') {
+      window.addEventListener('offline', handleOffline);
+      window.addEventListener('online', handleOnline);
+    }
+
     return () => {
+      if (typeof window !== 'undefined') {
+        window.removeEventListener('offline', handleOffline);
+        window.removeEventListener('online', handleOnline);
+      }
       connectionSessionRef.current++;
       clearTimers();
       cleanupWebRTC();
@@ -217,7 +275,7 @@ export function useWebRTC() {
 
     const payload = JSON.stringify(payloadObj);
 
-    // 1. WebRTC DataChannel が開通していれば直接P2P送信（信頼型 ordered: true）
+    // 1. WebRTC DataChannel が開通していれば高頻度パケットを直接P2P送信（信頼型 ordered: true）
     const dc = dataChannelRef.current;
     if (dc && dc.readyState === 'open' && !isCritical) {
       try {
@@ -228,12 +286,11 @@ export function useWebRTC() {
       }
     }
 
-    // 2. 重要制御メッセージ（離脱・開始等）またはP2P未確立時はMQTT経由で確実に送信
+    // 2. 重要制御メッセージまたはP2P未確立時はMQTT経由で確実に送信
     const topic = activeTopicRef.current;
     const client = mqttClientRef.current;
 
     if (!topic || !client || !client.connected) {
-      // MQTTが一時切断中でもP2Pが生きていればP2Pで送る
       if (dc && dc.readyState === 'open') {
         try {
           dc.send(payload);
@@ -250,149 +307,182 @@ export function useWebRTC() {
   }, []);
 
   // メッセージディスパッチ（重複を排除してリスナーに通知）
-  const dispatchMessage = useCallback((data: any, msgId?: string) => {
-    if (!data || typeof data !== 'object') return;
+  const dispatchMessage = useCallback(
+    (data: any, msgId?: string) => {
+      if (!data || typeof data !== 'object') return;
 
-    const isHighFreq = data.type === 'FRAME_INPUT' || data.type === 'INPUT_REQ';
-    if (!isHighFreq && msgId) {
-      if (processedMessageIdsRef.current.has(msgId)) return;
-      processedMessageIdsRef.current.add(msgId);
-      if (processedMessageIdsRef.current.size > 400) {
-        const arr = Array.from(processedMessageIdsRef.current);
-        processedMessageIdsRef.current = new Set(arr.slice(-200));
-      }
-    }
-
-    // WebRTC シグナリング処理（MQTT経由）
-    if (data.type === 'RTC_OFFER') {
-      if (roleRef.current === 'guest') {
-        handleRemoteOfferRef.current(data.sdp);
-      }
-      return;
-    }
-    if (data.type === 'RTC_ANSWER') {
-      if (roleRef.current === 'host') {
-        handleRemoteAnswerRef.current(data.sdp);
-      }
-      return;
-    }
-    if (data.type === 'RTC_ICE') {
-      handleRemoteIceRef.current(data.candidate);
-      return;
-    }
-
-    // 1. 切断・退室・タイムアウトメッセージ
-    if (data.type === 'DISCONNECT' || data.type === 'LEAVE_ROOM' || data.type === 'ROOM_DISBANDED') {
-      clearTimers();
-      cleanupWebRTC();
-      setConnectedState(false);
-      setIsConnecting(false);
-      setIsRoomReady(false);
-      setRole(null);
-      roleRef.current = null;
-      setOpponentName('');
-      setConnectionError(
-        data.reason ||
-          (data.type === 'ROOM_DISBANDED' ? 'ホストが部屋を解散しました。' : '相手が退室しました。')
-      );
-    }
-
-    if (data.type === 'TIMEOUT_DISCONNECT') {
-      clearTimers();
-      cleanupWebRTC();
-      setConnectedState(false);
-      setIsConnecting(false);
-      setIsRoomReady(false);
-      setRole(null);
-      roleRef.current = null;
-      setOpponentName('');
-      setConnectionError(data.reason || '10秒以上無操作だったため、対戦が自動終了しました。');
-    }
-
-    // 2. 2Pからの参加検知 (CLIENT_JOINED / PLAYER_INFO) - 1P (Host) 側で受信
-    if (data.type === 'CLIENT_JOINED' || (data.type === 'PLAYER_INFO' && roleRef.current === 'host')) {
-      const incomingName = data.guestName || data.name;
-      if (typeof incomingName === 'string') {
-        setOpponentName(incomingName);
-      }
-      setConnectedState(true);
-      setIsConnecting(false);
-      setConnectingStatus('');
-      setConnectionError(null);
-
-      // 1Pから即座にHOST_ACKを返信して2P側の接続を確定させる
-      if (roleRef.current === 'host') {
-        sendMessage({
-          type: 'HOST_ACK',
-          hostName: myInfoRef.current.name,
-          config: {
-            bombMode: myInfoRef.current.bombMode,
-            bombInterval: myInfoRef.current.bombInterval,
-          },
-          bombMode: myInfoRef.current.bombMode,
-          bombInterval: myInfoRef.current.bombInterval,
-        });
-
-        // 未開始ならWebRTC P2P DataChannelの確立を開始（失敗してもMQTTで継続動作）
-        if (!webrtcStartedRef.current) {
-          webrtcStartedRef.current = true;
-          setTimeout(() => {
-            if (isConnectedRef.current && roleRef.current === 'host') {
-              startWebRTCOfferRef.current();
-            }
-          }, 150);
+      const isHighFreq = data.type === 'FRAME_INPUT' || data.type === 'INPUT_REQ';
+      if (!isHighFreq && msgId) {
+        if (processedMessageIdsRef.current.has(msgId)) return;
+        processedMessageIdsRef.current.add(msgId);
+        if (processedMessageIdsRef.current.size > 400) {
+          const arr = Array.from(processedMessageIdsRef.current);
+          processedMessageIdsRef.current = new Set(arr.slice(-200));
         }
       }
-    }
 
-    // 3. 1PからのACK受領 (HOST_ACK) - 2P (Guest) 側で受信
-    if (data.type === 'HOST_ACK') {
-      clearTimers();
-      if (typeof data.hostName === 'string') {
-        setOpponentName(data.hostName);
+      // WebRTC シグナリング処理（MQTT経由）
+      if (data.type === 'RTC_OFFER') {
+        if (roleRef.current === 'guest') {
+          handleRemoteOfferRef.current(data.sdp);
+        }
+        return;
       }
-      const cfg = data.config || data;
-      if (cfg.bombMode === 'manual' || cfg.bombMode === 'auto') {
-        setBombModeState(cfg.bombMode);
-        myInfoRef.current.bombMode = cfg.bombMode;
+      if (data.type === 'RTC_ANSWER') {
+        if (roleRef.current === 'host') {
+          handleRemoteAnswerRef.current(data.sdp);
+        }
+        return;
       }
-      if (typeof cfg.bombInterval === 'number') {
-        setBombIntervalState(cfg.bombInterval);
-        myInfoRef.current.bombInterval = cfg.bombInterval;
+      if (data.type === 'RTC_ICE') {
+        handleRemoteIceRef.current(data.candidate);
+        return;
       }
-      setConnectedState(true);
-      setIsConnecting(false);
-      setIsRoomReady(true);
-      setConnectingStatus('');
-      setConnectionError(null);
-    }
 
-    // 4. ホストからのルール更新同期
-    if (
-      data.type === 'ROOM_SETTINGS' ||
-      data.type === 'HOST_CONFIG' ||
-      data.type === 'START_GAME' ||
-      data.type === 'SYNC_RESET'
-    ) {
-      if (data.bombMode === 'manual' || data.bombMode === 'auto') {
-        setBombModeState(data.bombMode);
-        myInfoRef.current.bombMode = data.bombMode;
+      // 1. 明示的な切断・退室・部屋解散メッセージ
+      if (data.type === 'DISCONNECT' || data.type === 'LEAVE_ROOM' || data.type === 'ROOM_DISBANDED') {
+        clearTimers();
+        cleanupWebRTC();
+        if (data.type === 'ROOM_DISBANDED' || roleRef.current === 'guest') {
+          // ホスト解散時は全員ルームから抜ける
+          setConnectedState(false);
+          setIsConnecting(false);
+          setIsRoomReady(false);
+          setInRoomState(false);
+          setServerStatus('idle');
+          setRole(null);
+          roleRef.current = null;
+          setRoomId('');
+          currentRoomIdRef.current = '';
+          setOpponentName('');
+          if (mqttClientRef.current) {
+            try { mqttClientRef.current.end(true); } catch {}
+            mqttClientRef.current = null;
+          }
+          setConnectionError(
+            data.reason ||
+              (data.type === 'ROOM_DISBANDED' ? 'ホストが部屋を解散しました。' : '相手が退室しました。')
+          );
+        } else {
+          // ゲスト退出時: ホストは部屋を維持して次のゲストを待機可能
+          setConnectedState(false);
+          setOpponentName('');
+          setLobbyNotice(data.reason || '相手が部屋を退出しました。新しい参加者を待機できます。');
+        }
       }
-      if (typeof data.bombInterval === 'number') {
-        setBombIntervalState(data.bombInterval);
-        myInfoRef.current.bombInterval = data.bombInterval;
-      }
-    }
 
-    // 登録されている全リスナーに通知
-    listenersRef.current.forEach((listener) => {
-      try {
-        listener(data);
-      } catch (err) {
-        console.error('Error in message listener:', err);
+      // 2. ロビーへ戻る通知（通信・ルーム所属は一切切らずに維持！）
+      if (data.type === 'RETURN_TO_LOBBY') {
+        setLobbyNotice(data.reason || '相手がロビーに戻りました（接続は維持されています）。');
       }
-    });
-  }, [clearTimers, cleanupWebRTC, sendMessage, setConnectedState]);
+
+      // 3. 一時切断からの自動復帰通知 (PEER_REJOIN)
+      if (data.type === 'PEER_REJOIN') {
+        if (typeof data.name === 'string') {
+          setOpponentName(data.name);
+        }
+        setConnectedState(true);
+        setConnectionError(null);
+        setLobbyNotice('相手が再接続しました。');
+        if (roleRef.current === 'host') {
+          sendMessage({
+            type: 'HOST_ACK',
+            hostName: myInfoRef.current.name,
+            config: {
+              bombMode: myInfoRef.current.bombMode,
+              bombInterval: myInfoRef.current.bombInterval,
+            },
+            bombMode: myInfoRef.current.bombMode,
+            bombInterval: myInfoRef.current.bombInterval,
+          });
+        }
+      }
+
+      // 4. 2Pからの参加検知 (CLIENT_JOINED / PLAYER_INFO) - 1P (Host) 側で受信
+      if (data.type === 'CLIENT_JOINED' || (data.type === 'PLAYER_INFO' && roleRef.current === 'host')) {
+        const incomingName = data.guestName || data.name;
+        if (typeof incomingName === 'string') {
+          setOpponentName(incomingName);
+        }
+        setConnectedState(true);
+        setIsConnecting(false);
+        setConnectingStatus('');
+        setConnectionError(null);
+
+        if (roleRef.current === 'host') {
+          sendMessage({
+            type: 'HOST_ACK',
+            hostName: myInfoRef.current.name,
+            config: {
+              bombMode: myInfoRef.current.bombMode,
+              bombInterval: myInfoRef.current.bombInterval,
+            },
+            bombMode: myInfoRef.current.bombMode,
+            bombInterval: myInfoRef.current.bombInterval,
+          });
+
+          if (!webrtcStartedRef.current) {
+            webrtcStartedRef.current = true;
+            setTimeout(() => {
+              if (isConnectedRef.current && roleRef.current === 'host') {
+                startWebRTCOfferRef.current();
+              }
+            }, 150);
+          }
+        }
+      }
+
+      // 5. 1PからのACK受領 (HOST_ACK) - 2P (Guest) 側で受信
+      if (data.type === 'HOST_ACK') {
+        clearTimers();
+        if (typeof data.hostName === 'string') {
+          setOpponentName(data.hostName);
+        }
+        const cfg = data.config || data;
+        if (cfg.bombMode === 'manual' || cfg.bombMode === 'auto') {
+          setBombModeState(cfg.bombMode);
+          myInfoRef.current.bombMode = cfg.bombMode;
+        }
+        if (typeof cfg.bombInterval === 'number') {
+          setBombIntervalState(cfg.bombInterval);
+          myInfoRef.current.bombInterval = cfg.bombInterval;
+        }
+        setConnectedState(true);
+        setIsConnecting(false);
+        setIsRoomReady(true);
+        setInRoomState(true);
+        setConnectingStatus('');
+        setConnectionError(null);
+      }
+
+      // 6. ホストからのルール更新同期
+      if (
+        data.type === 'ROOM_SETTINGS' ||
+        data.type === 'HOST_CONFIG' ||
+        data.type === 'START_GAME' ||
+        data.type === 'SYNC_RESET'
+      ) {
+        if (data.bombMode === 'manual' || data.bombMode === 'auto') {
+          setBombModeState(data.bombMode);
+          myInfoRef.current.bombMode = data.bombMode;
+        }
+        if (typeof data.bombInterval === 'number') {
+          setBombIntervalState(data.bombInterval);
+          myInfoRef.current.bombInterval = data.bombInterval;
+        }
+      }
+
+      // 登録されている全リスナーに通知
+      listenersRef.current.forEach((listener) => {
+        try {
+          listener(data);
+        } catch (err) {
+          console.error('Error in message listener:', err);
+        }
+      });
+    },
+    [clearTimers, cleanupWebRTC, sendMessage, setConnectedState, setInRoomState]
+  );
 
   // WebRTC DataChannel セットアップ
   const setupDataChannel = useCallback(
@@ -426,7 +516,6 @@ export function useWebRTC() {
     [dispatchMessage]
   );
 
-  // WebRTC Offer 作成＆送信（ホスト側）
   const startWebRTCOffer = useCallback(async () => {
     if (typeof window === 'undefined' || !window.RTCPeerConnection) return;
     if (peerConnectionRef.current) {
@@ -447,7 +536,6 @@ export function useWebRTC() {
         }
       };
 
-      // ディレイ方式ロックステップ向けの信頼型・順序保証 DataChannel
       const dc = pc.createDataChannel('war-game-lockstep', {
         ordered: true,
       });
@@ -465,7 +553,6 @@ export function useWebRTC() {
     }
   }, [sendSignaling, setupDataChannel]);
 
-  // WebRTC Offer 受信＆Answer 送信（ゲスト側）
   const handleRemoteOffer = useCallback(
     async (sdp: any) => {
       if (typeof window === 'undefined' || !window.RTCPeerConnection) return;
@@ -514,7 +601,6 @@ export function useWebRTC() {
     [sendSignaling, setupDataChannel]
   );
 
-  // WebRTC Answer 受信（ホスト側）
   const handleRemoteAnswer = useCallback(async (sdp: any) => {
     const pc = peerConnectionRef.current;
     if (!pc) return;
@@ -531,7 +617,6 @@ export function useWebRTC() {
     }
   }, []);
 
-  // WebRTC ICE Candidate 受信
   const handleRemoteIce = useCallback(async (candidate: any) => {
     const pc = peerConnectionRef.current;
     if (pc && pc.remoteDescription && pc.remoteDescription.type) {
@@ -550,7 +635,7 @@ export function useWebRTC() {
     handleRemoteIceRef.current = handleRemoteIce;
   }, [startWebRTCOffer, handleRemoteOffer, handleRemoteAnswer, handleRemoteIce]);
 
-  // MQTT クライアント接続ヘルパー（マルチブローカー自動フェイルオーバー＆再接続安全設計）
+  // MQTT クライアント接続ヘルパー（自動再接続・フェイルオーバー・状態同期完備）
   const connectMQTT = useCallback(
     (topic: string, onInitialSubscribed: () => void, brokerIndex = 0) => {
       const sessionId = ++connectionSessionRef.current;
@@ -569,6 +654,7 @@ export function useWebRTC() {
       const brokerUrl = BROKERS[brokerIndex] || BROKERS[0];
       const clientId = `tank_${roleRef.current || 'user'}_${Date.now().toString(36)}_${Math.random().toString(16).substring(2, 6)}`;
 
+      setServerStatus('reconnecting');
       let didInitialSubscribe = false;
 
       const tryFailoverOrError = (reason: string) => {
@@ -580,9 +666,13 @@ export function useWebRTC() {
           setConnectingStatus('予備サーバーへ切り替え中...');
           connectMQTT(topic, onInitialSubscribed, brokerIndex + 1);
         } else {
+          setServerStatus('disconnected');
           setIsConnecting(false);
           setIsRoomReady(false);
-          setConnectionError('通信サーバーに接続できませんでした。ネットワーク環境を確認してもう一度お試しください。');
+          setInRoomState(false);
+          setConnectionError(
+            '通信サーバーに接続できませんでした。ネットワーク環境を確認してもう一度お試しください。'
+          );
         }
       };
 
@@ -594,7 +684,6 @@ export function useWebRTC() {
         keepalive: 30,
       });
 
-      // 6秒以内に接続・購読完了しなければ自動的に予備ブローカーへ切替
       brokerTimeoutRef.current = setTimeout(() => {
         if (!didInitialSubscribe) {
           try { client.end(true); } catch {}
@@ -614,9 +703,20 @@ export function useWebRTC() {
               clearTimeout(brokerTimeoutRef.current);
               brokerTimeoutRef.current = null;
             }
+            setServerStatus('connected');
+
             if (!didInitialSubscribe) {
               didInitialSubscribe = true;
               onInitialSubscribed();
+            } else if (inRoomRef.current && roleRef.current) {
+              // 自動再接続後の復帰通知（ルーム所属を維持したまま同期回復）
+              setConnectingStatus('');
+              setLobbyNotice('サーバーへ再接続しました。');
+              sendMessage({
+                type: 'PEER_REJOIN',
+                name: myInfoRef.current.name,
+                role: roleRef.current,
+              });
             }
           } else {
             tryFailoverOrError(err.message);
@@ -624,12 +724,34 @@ export function useWebRTC() {
         });
       });
 
+      client.on('reconnect', () => {
+        if (connectionSessionRef.current !== sessionId) return;
+        if (inRoomRef.current) {
+          setServerStatus('reconnecting');
+          setConnectingStatus('サーバーへ再接続中...');
+        }
+      });
+
+      client.on('offline', () => {
+        if (connectionSessionRef.current !== sessionId) return;
+        if (inRoomRef.current) {
+          setServerStatus('reconnecting');
+          setConnectingStatus('通信が一時停止しました。再接続を試みています...');
+        }
+      });
+
+      client.on('close', () => {
+        if (connectionSessionRef.current !== sessionId) return;
+        if (inRoomRef.current && typeof navigator !== 'undefined' && !navigator.onLine) {
+          setServerStatus('disconnected');
+        }
+      });
+
       client.on('message', (_t, msgBuffer) => {
         if (connectionSessionRef.current !== sessionId) return;
         try {
           const raw = msgBuffer.toString();
           const data = JSON.parse(raw);
-          // 自分が送信したメッセージは除外
           if (data && data._fromRole !== roleRef.current) {
             dispatchMessage(data, data._id);
           }
@@ -646,7 +768,7 @@ export function useWebRTC() {
 
       mqttClientRef.current = client;
     },
-    [dispatchMessage]
+    [dispatchMessage, sendMessage, setInRoomState]
   );
 
   // ホストとして部屋を作成して待機 (1P)
@@ -662,13 +784,17 @@ export function useWebRTC() {
     setConnectedState(false);
     setIsConnecting(true);
     setIsRoomReady(false);
-    setConnectingStatus('部屋を作成中...');
+    setInRoomState(true);
+    setConnectingStatus('部屋を作成しています...');
     setConnectionError(null);
+    setLobbyNotice(null);
     setOpponentName('');
 
-    // 常に新しい4文字ルームIDを発行し、表示用peerIdとトピックIDを完全一致させる
-    const newRoomId = generateRoomId();
+    // 数字0-9・小文字英字a-zのみの6文字ユニークIDを生成
+    const newRoomId = generateRoomId(usedRoomIdsRef.current);
+    usedRoomIdsRef.current.add(newRoomId);
     setPeerId(newRoomId);
+    setRoomId(newRoomId);
     currentRoomIdRef.current = newRoomId;
 
     const topic = `war-game-room-${newRoomId}`;
@@ -678,14 +804,14 @@ export function useWebRTC() {
       setIsRoomReady(true);
       setConnectingStatus('相手の参加を待っています...');
     });
-  }, [connectMQTT, clearTimers, cleanupWebRTC, setConnectedState]);
+  }, [connectMQTT, clearTimers, cleanupWebRTC, setConnectedState, setInRoomState]);
 
   // ゲストとして部屋に参加 (2P)
   const connectToHost = useCallback(
     (hostId: string) => {
-      const cleanHostId = hostId.toUpperCase().replace(/[^A-Z0-9]/g, '').trim();
+      const cleanHostId = normalizeRoomId(hostId);
       if (!cleanHostId) {
-        setConnectionError('ルームIDを入力してください。');
+        setConnectionError('ルームID（半角英小文字・数字）を入力してください。');
         return;
       }
 
@@ -696,12 +822,15 @@ export function useWebRTC() {
       setGameModeState('online');
       gameModeRef.current = 'online';
       setConnectionError(null);
+      setLobbyNotice(null);
       setIsConnecting(true);
       setIsRoomReady(false);
+      setInRoomState(true);
       setConnectedState(false);
       setConnectingStatus('サーバーに接続中...');
       setOpponentName('');
 
+      setRoomId(cleanHostId);
       currentRoomIdRef.current = cleanHostId;
       setRole('guest');
       roleRef.current = 'guest';
@@ -709,7 +838,6 @@ export function useWebRTC() {
       const topic = `war-game-room-${cleanHostId}`;
 
       connectMQTT(topic, () => {
-        // 購読完了後、ホストへ参加ハンドシェイクをリトライ送信
         let attempts = 0;
         const maxAttempts = 12;
 
@@ -737,8 +865,18 @@ export function useWebRTC() {
             handshakeTimeoutRef.current = setTimeout(() => {
               if (!isConnectedRef.current) {
                 setIsConnecting(false);
+                setInRoomState(false);
+                setServerStatus('idle');
+                setRole(null);
+                roleRef.current = null;
+                setRoomId('');
+                currentRoomIdRef.current = '';
+                if (mqttClientRef.current) {
+                  try { mqttClientRef.current.end(true); } catch {}
+                  mqttClientRef.current = null;
+                }
                 setConnectionError(
-                  `部屋「${cleanHostId}」のホストが見つかりません。IDが正しいか、ホストが部屋を作成済みか確認してください。`
+                  `ルーム「${cleanHostId}」のホストが見つかりません。IDが正しいか、ホストが部屋を作成済みか確認してください。`
                 );
               }
             }, 2000);
@@ -749,7 +887,36 @@ export function useWebRTC() {
         handshakeIntervalRef.current = setInterval(sendJoinHandshake, 750);
       });
     },
-    [connectMQTT, clearTimers, cleanupWebRTC, sendMessage, setConnectedState]
+    [connectMQTT, clearTimers, cleanupWebRTC, sendMessage, setConnectedState, setInRoomState]
+  );
+
+  // 対戦画面からロビーへ戻る（接続・ルーム所属・Host/Guestを完全維持！）
+  const returnToLobby = useCallback(
+    (reason?: string) => {
+      if (gameModeRef.current === 'cpu') {
+        setConnectedState(false);
+        setInRoomState(false);
+        setRole(null);
+        roleRef.current = null;
+        return;
+      }
+
+      const currentRole = roleRef.current || 'host';
+      const notice =
+        reason ||
+        (currentRole === 'host'
+          ? 'ホストがロビーに戻りました（接続維持中）。'
+          : 'ゲストがロビーに戻りました（接続維持中）。');
+
+      sendMessage({
+        type: 'RETURN_TO_LOBBY',
+        reason: notice,
+        byRole: currentRole,
+      });
+
+      setLobbyNotice('ロビーに戻りました（ルーム接続は維持されています）。');
+    },
+    [sendMessage, setConnectedState, setInRoomState]
   );
 
   const setConnectionMode = useCallback((_mode: ConnectionMode) => {}, []);
@@ -777,11 +944,15 @@ export function useWebRTC() {
     setConnectedState(true);
     setIsConnecting(false);
     setIsRoomReady(true);
+    setInRoomState(false);
+    setServerStatus('idle');
     setConnectingStatus('');
     setConnectionError(null);
-  }, [clearTimers, cleanupWebRTC, setConnectedState]);
+    setLobbyNotice(null);
+  }, [clearTimers, cleanupWebRTC, setConnectedState, setInRoomState]);
 
   const startGame = useCallback(() => {
+    setLobbyNotice(null);
     const startPayload: GameMessage = {
       type: 'START_GAME',
       bombMode: myInfoRef.current.bombMode,
@@ -797,7 +968,7 @@ export function useWebRTC() {
       try {
         localStorage.setItem('tank_game_player_name', name);
       } catch {}
-      if (isConnectedRef.current) {
+      if (isConnectedRef.current && gameModeRef.current === 'online') {
         sendMessage({
           type: 'PLAYER_INFO',
           name,
@@ -817,7 +988,7 @@ export function useWebRTC() {
       try {
         localStorage.setItem('tank_game_bomb_mode', mode);
       } catch {}
-      if (isConnectedRef.current && roleRef.current === 'host') {
+      if (isConnectedRef.current && roleRef.current === 'host' && gameModeRef.current === 'online') {
         sendMessage({
           type: 'ROOM_SETTINGS',
           bombMode: mode,
@@ -836,7 +1007,7 @@ export function useWebRTC() {
       try {
         localStorage.setItem('tank_game_bomb_interval', interval.toString());
       } catch {}
-      if (isConnectedRef.current && roleRef.current === 'host') {
+      if (isConnectedRef.current && roleRef.current === 'host' && gameModeRef.current === 'online') {
         sendMessage({
           type: 'ROOM_SETTINGS',
           bombMode: myInfoRef.current.bombMode,
@@ -859,38 +1030,49 @@ export function useWebRTC() {
     activeTopicRef.current = '';
 
     setConnectedState(false);
+    setInRoomState(false);
+    setServerStatus('idle');
     setIsConnecting(false);
     setIsRoomReady(false);
     setConnectingStatus('');
     setRole(null);
     roleRef.current = null;
+    setRoomId('');
+    currentRoomIdRef.current = '';
     setOpponentName('');
+    setLobbyNotice(null);
     processedMessageIdsRef.current.clear();
-  }, [clearTimers, cleanupWebRTC, setConnectedState]);
+  }, [clearTimers, cleanupWebRTC, setConnectedState, setInRoomState]);
 
+  // 明示的な部屋解散・退出（ここで初めて通信を切断する）
   const leaveRoom = useCallback(
     (reason?: string) => {
       const currentRole = roleRef.current;
-      const leaveType = currentRole === 'host' ? 'ROOM_DISBANDED' : 'LEAVE_ROOM';
-      const payload = {
-        type: leaveType,
-        reason:
-          reason ||
-          (currentRole === 'host' ? 'ホストが部屋を解散しました。' : '相手が退室しました。'),
-      };
+      if (gameModeRef.current === 'online' && currentRole) {
+        const leaveType = currentRole === 'host' ? 'ROOM_DISBANDED' : 'LEAVE_ROOM';
+        const payload = {
+          type: leaveType,
+          reason:
+            reason ||
+            (currentRole === 'host' ? 'ホストが部屋を解散しました。' : '相手が退室しました。'),
+        };
+        sendMessage(payload as any);
+      }
 
-      // 先に離脱メッセージを送信し、WebSocket送信フラッシュ後に切断する
-      sendMessage(payload as any);
-
-      // ローカルUI状態は即座にリセット
+      connectionSessionRef.current++;
       clearTimers();
       setConnectedState(false);
+      setInRoomState(false);
+      setServerStatus('idle');
       setIsConnecting(false);
       setIsRoomReady(false);
       setConnectingStatus('');
       setRole(null);
       roleRef.current = null;
+      setRoomId('');
+      currentRoomIdRef.current = '';
       setOpponentName('');
+      setLobbyNotice(null);
 
       const clientToClose = mqttClientRef.current;
       mqttClientRef.current = null;
@@ -904,7 +1086,7 @@ export function useWebRTC() {
         }, 150);
       }
     },
-    [clearTimers, cleanupWebRTC, sendMessage, setConnectedState]
+    [clearTimers, cleanupWebRTC, sendMessage, setConnectedState, setInRoomState]
   );
 
   const onMessage = useCallback((callback: (data: any) => void) => {
@@ -923,6 +1105,9 @@ export function useWebRTC() {
     startCpuGame,
     startGame,
     peerId,
+    roomId,
+    inRoom,
+    serverStatus,
     isConnected,
     isConnecting,
     isRoomReady,
@@ -930,6 +1115,8 @@ export function useWebRTC() {
     connectingStatus,
     connectionError,
     setConnectionError,
+    lobbyNotice,
+    setLobbyNotice,
     role,
     playerName,
     setPlayerName,
@@ -942,6 +1129,7 @@ export function useWebRTC() {
     opponentBombInterval,
     startHosting,
     connectToHost,
+    returnToLobby,
     disconnect,
     leaveRoom,
     sendMessage,

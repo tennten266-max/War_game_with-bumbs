@@ -1,36 +1,49 @@
 // src/app/game/page.tsx
 'use client';
 
-import { useRef, useCallback, useEffect } from 'react';
+import { useRef, useCallback, useEffect, useState } from 'react';
 import { useRouter } from 'next/navigation';
 import GameCanvas, { GameCanvasHandle } from '@/components/GameCanvas';
 import VirtualPad from '@/components/VirtualPad';
+import ConnectionBar from '@/components/ConnectionBar';
 import { useWebRTCContext } from '@/context/WebRTCContext';
 import InfoModal from '@/components/InfoModal';
 
 export default function GamePage() {
   const router = useRouter();
-  const { role, isConnected, isP2PActive, isCpuMode, playerName, bombMode, bombInterval, onMessage } = useWebRTCContext();
+  const {
+    role,
+    roomId,
+    inRoom,
+    serverStatus,
+    isConnected,
+    isP2PActive,
+    isCpuMode,
+    bombMode,
+    bombInterval,
+  } = useWebRTCContext();
+
   const canvasRef = useRef<GameCanvasHandle>(null);
   const hasEnteredRef = useRef<boolean>(false);
+  const [matchState, setMatchState] = useState<'PLAYING' | 'WIN' | 'LOSE' | 'DRAW'>('PLAYING');
 
   useEffect(() => {
-    if (isConnected || role || isCpuMode) {
+    if (isConnected || inRoom || role || isCpuMode) {
       hasEnteredRef.current = true;
     }
-  }, [isConnected, role, isCpuMode]);
+  }, [isConnected, inRoom, role, isCpuMode]);
 
-  // 未接続で直接 /game に来た場合はトップページへリダイレクト
+  // 未接続で直接 /game URL にアクセスされた場合のみトップページへ戻す
   useEffect(() => {
-    if (!hasEnteredRef.current && !isConnected && !role && !isCpuMode) {
+    if (!hasEnteredRef.current && !isConnected && !inRoom && !role && !isCpuMode) {
       const timer = setTimeout(() => {
-        if (!isConnected && !role && !isCpuMode) {
+        if (!isConnected && !inRoom && !role && !isCpuMode) {
           router.push('/');
         }
       }, 1000);
       return () => clearTimeout(timer);
     }
-  }, [isConnected, role, isCpuMode, router]);
+  }, [isConnected, inRoom, role, isCpuMode, router]);
 
   // バーチャルパッド操作ハンドラ
   const handlePadMove = useCallback((vector: { x: number; y: number; active: boolean }) => {
@@ -41,81 +54,79 @@ export default function GamePage() {
     canvasRef.current?.handleMoveInput({ x: vector.x, y: vector.y });
   }, []);
 
-  // 爆弾設置ハンドラ
+  // 爆弾設置ハンドラ（パッドタップ・専用ボタン共通、GameCanvas側で二重発火防止済み）
   const handlePlaceBomb = useCallback(() => {
     canvasRef.current?.placeBomb();
   }, []);
 
-  const isHost = !role || role === 'host';
   const displayInterval = (bombInterval || 2.0).toFixed(1);
+  const isManual = bombMode === 'manual';
 
   return (
-    <main className="flex flex-col items-center justify-between h-[100dvh] max-h-[100dvh] bg-gray-950 text-white px-3 pt-2 pb-[max(2rem,env(safe-area-inset-bottom,28px))] select-none touch-none overflow-hidden relative">
-      {/* ヘッダー */}
-      <header className="w-full max-w-md flex items-center justify-between py-2 px-3 bg-gray-900/70 border border-gray-800 rounded-xl shrink-0">
-        <div>
-          <div className="flex items-center gap-2">
-            <h1 className="text-base font-black text-transparent bg-clip-text bg-gradient-to-r from-blue-400 to-red-400 leading-tight">
-              BOMB BATTLE 2D
-            </h1>
-            {!isCpuMode && (
-              <span
-                className={`text-[9px] font-bold px-1.5 py-0.2 rounded border ${
-                  isP2PActive
-                    ? 'bg-emerald-950/70 text-emerald-300 border-emerald-500/40'
-                    : 'bg-blue-950/70 text-blue-300 border-blue-500/40'
-                }`}
-              >
-                {isP2PActive ? '⚡ P2P (ディレイ同期)' : '🌐 Cloud (ディレイ同期)'}
-              </span>
-            )}
-          </div>
-          <p className="text-[11px] text-gray-400 flex items-center gap-1.5">
-            <span>{isHost ? '👑 1P (Host)' : '⚔️ 2P (Guest)'}:</span>
-            <span className="font-bold text-white truncate max-w-[100px]">{playerName}</span>
-          </p>
-        </div>
-
-        <div className="text-right">
+    <main className="flex flex-col items-center justify-between h-[100dvh] max-h-[100dvh] bg-arena-grid text-slate-100 px-3 pt-2 pb-[max(1.25rem,env(safe-area-inset-bottom,20px))] select-none touch-none overflow-hidden relative gap-1.5">
+      {/* 常時表示トップステータスバー（画面名・接続状態・ルームID） */}
+      <ConnectionBar
+        screenLabel={matchState === 'PLAYING' ? '対戦中' : '試合結果'}
+        serverStatus={serverStatus}
+        inRoom={inRoom}
+        roomId={roomId}
+        isCpuMode={isCpuMode}
+        isP2PActive={isP2PActive}
+        opponentConnected={isConnected}
+        rightSlot={
           <span
-            className={`inline-flex items-center px-2 py-0.5 rounded-md text-[10px] font-bold ${
+            className={`inline-flex items-center px-2 py-1 rounded-lg text-[10px] font-bold border ${
               bombMode === 'auto'
-                ? 'bg-amber-950/80 text-amber-300 border border-amber-600/40 animate-pulse'
-                : 'bg-blue-950/80 text-blue-300 border border-blue-600/40'
+                ? 'bg-amber-950/80 text-amber-300 border-amber-500/40'
+                : 'bg-blue-950/80 text-sky-300 border-sky-500/40'
             }`}
           >
-            {bombMode === 'auto' ? `⏱️ 自動設置 (${displayInterval}s)` : '🎮 手動設置'}
+            {bombMode === 'auto' ? `⏱️ 自動 ${displayInterval}s` : '🎮 手動'}
           </span>
-        </div>
-      </header>
+        }
+      />
 
       {/* ゲーム画面 Canvas */}
-      <div className="flex-1 flex items-center justify-center my-1 w-full max-w-md">
-        <GameCanvas ref={canvasRef} />
+      <div className="flex-1 min-h-0 flex items-center justify-center w-full max-w-lg animate-fade-in">
+        <GameCanvas ref={canvasRef} onGameStateChange={setMatchState} />
       </div>
 
-      {/* 操作エリア */}
-      <div className="w-full max-w-md flex flex-col gap-2 shrink-0 mb-1">
-        {bombMode === 'manual' ? (
-          <button
-            onClick={handlePlaceBomb}
-            className="w-full py-2.5 sm:py-3 bg-gradient-to-r from-red-600 to-amber-600 hover:from-red-500 hover:to-amber-500 text-white font-black text-base rounded-xl shadow-lg active:scale-95 transition flex items-center justify-center gap-2"
-          >
-            <span>💣</span>
-            <span>BOMB (爆弾設置)</span>
-          </button>
+      {/* 操作コントロールエリア（手動モード時はパッドタップ + 専用ボタンの両方に対応） */}
+      <div className="w-full max-w-lg shrink-0">
+        {isManual ? (
+          <div className="grid grid-cols-3 gap-2.5 h-36 sm:h-40">
+            {/* 左2/3: 移動＆タップ爆弾対応コントローラー */}
+            <div className="col-span-2 rounded-2xl border border-slate-800/90 bg-slate-900/70 shadow-inner overflow-hidden">
+              <VirtualPad
+                onMove={handlePadMove}
+                onTapBomb={handlePlaceBomb}
+                allowTapBomb={true}
+                radius={52}
+              />
+            </div>
+
+            {/* 右1/3: 移動しながら同時押し可能な専用爆弾ボタン */}
+            <button
+              type="button"
+              onPointerDown={(e) => {
+                e.preventDefault();
+                e.stopPropagation();
+                handlePlaceBomb();
+              }}
+              className="col-span-1 rounded-2xl bg-gradient-to-br from-rose-600 via-orange-600 to-amber-500 hover:brightness-110 active:scale-[0.96] border-2 border-amber-300/40 shadow-xl shadow-rose-600/25 flex flex-col items-center justify-center gap-1 text-white transition cursor-pointer touch-none"
+              style={{ touchAction: 'none' }}
+              aria-label="爆弾を設置する"
+            >
+              <span className="text-3xl leading-none drop-shadow">💣</span>
+              <span className="text-sm font-black tracking-wide">BOMB</span>
+              <span className="text-[9px] font-bold text-amber-100/90">押して設置</span>
+            </button>
+          </div>
         ) : (
-          <div className="w-full py-1.5 bg-amber-950/40 border border-amber-700/30 rounded-xl text-center">
-            <p className="text-[11px] font-semibold text-amber-300 flex items-center justify-center gap-1">
-              <span className="inline-block w-2 h-2 rounded-full bg-amber-400 animate-ping mr-1"></span>
-              {displayInterval}秒ごとに自機位置へ自動で爆弾を設置中
-            </p>
+          <div className="h-36 sm:h-40 rounded-2xl border border-slate-800/90 bg-slate-900/70 shadow-inner overflow-hidden">
+            <VirtualPad onMove={handlePadMove} allowTapBomb={false} radius={54} />
           </div>
         )}
-
-        <div className="w-full h-36 sm:h-40 bg-gray-900/70 border border-gray-800 rounded-2xl relative overflow-hidden shadow-inner">
-          <VirtualPad onMove={handlePadMove} radius={52} />
-        </div>
       </div>
 
       {/* 遊び方・ライセンス情報モーダル */}

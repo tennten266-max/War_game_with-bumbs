@@ -12,7 +12,6 @@ import {
   createInitialState,
   stepSimulation,
   quantizeInput,
-  NEUTRAL_INPUT,
 } from '@/engine/gameSimulation';
 import { DelayLockstepEngine } from '@/engine/delayLockstep';
 
@@ -21,9 +20,14 @@ export interface GameCanvasHandle {
   placeBomb: () => void;
 }
 
-const DELAY_FRAMES = 4; // 30Hz × 4フレーム = 約133ms ディレイ方式バッファ
+interface GameCanvasProps {
+  onGameStateChange?: (state: 'PLAYING' | 'WIN' | 'LOSE' | 'DRAW') => void;
+}
 
-const GameCanvas = forwardRef<GameCanvasHandle>((_, ref) => {
+const DELAY_FRAMES = 4; // 30Hz × 4フレーム = 約133ms ディレイ方式バッファ
+const BOMB_TRIGGER_DEBOUNCE_MS = 120;
+
+const GameCanvas = forwardRef<GameCanvasHandle, GameCanvasProps>(({ onGameStateChange }, ref) => {
   const router = useRouter();
   const {
     isCpuMode,
@@ -32,7 +36,8 @@ const GameCanvas = forwardRef<GameCanvasHandle>((_, ref) => {
     bombInterval,
     playerName,
     opponentName,
-    isConnected,
+    serverStatus,
+    returnToLobby,
     leaveRoom,
     sendMessage,
     onMessage,
@@ -46,17 +51,16 @@ const GameCanvas = forwardRef<GameCanvasHandle>((_, ref) => {
   const [gameState, setGameState] = useState<'PLAYING' | 'WIN' | 'LOSE' | 'DRAW'>('PLAYING');
   const [isSyncStalled, setIsSyncStalled] = useState<boolean>(false);
 
-  // タイムアウト・切断検知状態
-  const [timeoutReason, setTimeoutReason] = useState<'INACTIVE' | 'DISCONNECTED' | null>(null);
-  const [timeoutMessage, setTimeoutMessage] = useState<string>('相手の動きがみられないため、ゲームを終了します。');
-  const [countdown, setCountdown] = useState<number>(3);
+  // 明示的切断・部屋解散時の通知ダイアログ（時間経過による自動切断は撤廃済み）
+  const [disconnectModalMsg, setDisconnectModalMsg] = useState<string | null>(null);
 
   // Ref同期（アニメーションループ内で最新値を参照）
   const p1HpRef = useRef<number>(3);
   const p2HpRef = useRef<number>(3);
   const gameStateRef = useRef<'PLAYING' | 'WIN' | 'LOSE' | 'DRAW'>('PLAYING');
-  const timeoutReasonRef = useRef<'INACTIVE' | 'DISCONNECTED' | null>(null);
+  const disconnectModalRef = useRef<string | null>(null);
   const isSyncStalledRef = useRef<boolean>(false);
+  const lastBombTriggerTimeRef = useRef<number>(0);
 
   // ディレイ方式ロックステップエンジン（オンライン2P用）
   const engineRef = useRef<DelayLockstepEngine | null>(null);
@@ -68,14 +72,13 @@ const GameCanvas = forwardRef<GameCanvasHandle>((_, ref) => {
   const cpuPendingBombRef = useRef<boolean>(false);
   const lastCpuBombTimeRef = useRef<number>(0);
 
-  // タイムアウト・通信監視用タイマー
-  const lastOpponentPacketTimeRef = useRef<number>(Date.now());
-  const lastMyActionTimeRef = useRef<number>(Date.now());
-  const gameMountedTimeRef = useRef<number>(Date.now());
-
   // 表示名
   const p1DisplayName = currentRole === 'host' ? (playerName || '1P (Host)') : (opponentName || '1P (Host)');
   const p2DisplayName = currentRole === 'guest' ? (playerName || '2P (Guest)') : (opponentName || '2P (Guest)');
+
+  useEffect(() => {
+    onGameStateChange?.(gameState);
+  }, [gameState, onGameStateChange]);
 
   // エンジン初期化（オンラインモード時）
   useEffect(() => {
@@ -103,7 +106,6 @@ const GameCanvas = forwardRef<GameCanvasHandle>((_, ref) => {
     return () => {
       engineRef.current = null;
     };
-    // bombMode / bombInterval の変更時は updateConfig で反映し、エンジン自体は再生成しない
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [isCpuMode, currentRole, sendMessage]);
 
@@ -130,16 +132,11 @@ const GameCanvas = forwardRef<GameCanvasHandle>((_, ref) => {
     gameStateRef.current = 'PLAYING';
     setGameState('PLAYING');
 
-    timeoutReasonRef.current = null;
-    setTimeoutReason(null);
+    disconnectModalRef.current = null;
+    setDisconnectModalMsg(null);
 
     isSyncStalledRef.current = false;
     setIsSyncStalled(false);
-
-    const now = Date.now();
-    lastOpponentPacketTimeRef.current = now;
-    lastMyActionTimeRef.current = now;
-    gameMountedTimeRef.current = now;
   }, [bombMode, bombInterval]);
 
   // 通信メッセージの受信処理（オンライン対戦時）
@@ -148,7 +145,6 @@ const GameCanvas = forwardRef<GameCanvasHandle>((_, ref) => {
 
     const unsubscribe = onMessage((data: GameMessage) => {
       if (!data || typeof data !== 'object') return;
-      lastOpponentPacketTimeRef.current = Date.now();
 
       if (data.type === 'FRAME_INPUT' && Array.isArray(data.items)) {
         engineRef.current?.receiveRemoteInputs(data.items);
@@ -165,104 +161,29 @@ const GameCanvas = forwardRef<GameCanvasHandle>((_, ref) => {
         return;
       }
 
-      if (data.type === 'TIMEOUT_DISCONNECT') {
-        timeoutReasonRef.current = 'INACTIVE';
-        setTimeoutReason('INACTIVE');
-        setTimeoutMessage(data.reason || '10秒以上無操作だったため、対戦を終了しました。');
+      // 相手が「ロビーに戻る」を押した場合: 通信を維持したまま自分もロビーへ遷移！
+      if (data.type === 'RETURN_TO_LOBBY') {
+        router.push('/');
         return;
       }
 
-      if (
-        data.type === 'RETURN_TO_LOBBY' ||
-        data.type === 'LEAVE_ROOM' ||
-        data.type === 'ROOM_DISBANDED' ||
-        data.type === 'DISCONNECT'
-      ) {
-        timeoutReasonRef.current = 'DISCONNECTED';
-        setTimeoutReason('DISCONNECTED');
-        setTimeoutMessage(
+      // 明示的な部屋解散・退出時のみモーダル表示
+      if (data.type === 'LEAVE_ROOM' || data.type === 'ROOM_DISBANDED' || data.type === 'DISCONNECT') {
+        const msg =
           data.reason ||
-            (data.type === 'ROOM_DISBANDED' ? 'ホストが部屋を解散しました。' : '相手が部屋を退出しました。')
-        );
+          (data.type === 'ROOM_DISBANDED' ? 'ホストが部屋を解散しました。' : '相手が部屋を退出しました。');
+        disconnectModalRef.current = msg;
+        setDisconnectModalMsg(msg);
       }
     });
 
     return unsubscribe;
-  }, [isCpuMode, onMessage, resetGame]);
+  }, [isCpuMode, onMessage, resetGame, router]);
 
-  // 10秒無操作・通信切断監視タイマー
-  useEffect(() => {
-    if (isCpuMode) return;
-
-    const checkInterval = setInterval(() => {
-      if (gameStateRef.current !== 'PLAYING' || timeoutReasonRef.current !== null) return;
-      const now = Date.now();
-
-      // 試合開始直後の5秒間は猶予期間
-      if (now - gameMountedTimeRef.current < 5000) return;
-
-      // 1. 自機の10秒無操作検知
-      if (now - lastMyActionTimeRef.current >= 10000) {
-        const msg = '10秒以上操作がなかったため、対戦を終了しました。';
-        sendMessage({ type: 'TIMEOUT_DISCONNECT', reason: msg });
-        timeoutReasonRef.current = 'INACTIVE';
-        setTimeoutReason('INACTIVE');
-        setTimeoutMessage(msg);
-        return;
-      }
-
-      // 2. 相手からのパケット完全途絶検知 (10秒)
-      if (now - lastOpponentPacketTimeRef.current >= 10000) {
-        const msg = '相手との通信が途絶えたため、対戦を終了しました。';
-        timeoutReasonRef.current = 'DISCONNECTED';
-        setTimeoutReason('DISCONNECTED');
-        setTimeoutMessage(msg);
-        return;
-      }
-
-      // 3. 接続状態フラグ切断検知
-      if (!isConnected) {
-        timeoutReasonRef.current = 'DISCONNECTED';
-        setTimeoutReason('DISCONNECTED');
-        setTimeoutMessage('相手との接続が切断されました。');
-      }
-    }, 500);
-
-    return () => clearInterval(checkInterval);
-  }, [isCpuMode, isConnected, sendMessage]);
-
-  // タイムアウト発生時の自動リダイレクトカウントダウン（3秒後に初期画面へ遷移）
-  useEffect(() => {
-    if (!timeoutReason) return;
-
-    setCountdown(3);
-    const timer = setInterval(() => {
-      setCountdown((prev) => {
-        if (prev <= 1) {
-          clearInterval(timer);
-          if (!isCpuMode) {
-            leaveRoom('タイムアウトにより対戦を終了しました。');
-          }
-          router.push('/');
-          return 0;
-        }
-        return prev - 1;
-      });
-    }, 1000);
-
-    return () => clearInterval(timer);
-  }, [timeoutReason, router, leaveRoom, isCpuMode]);
-
-  // 移動入力ハンドラ（バーチャルパッドから毎フレーム呼ばれる）
+  // 移動入力ハンドラ
   const handleMoveInput = useCallback(
     (vector: Vector2D) => {
-      if (gameStateRef.current !== 'PLAYING' || timeoutReasonRef.current !== null) return;
-
-      const isMoving = Math.abs(vector.x) > 0.01 || Math.abs(vector.y) > 0.01;
-      if (isMoving) {
-        lastMyActionTimeRef.current = Date.now();
-      }
-
+      if (gameStateRef.current !== 'PLAYING' || disconnectModalRef.current !== null) return;
       const q = quantizeInput(vector.x, vector.y, false);
       if (isCpuMode) {
         cpuLocalMoveRef.current = { dx: q.dx, dy: q.dy };
@@ -273,10 +194,12 @@ const GameCanvas = forwardRef<GameCanvasHandle>((_, ref) => {
     [isCpuMode]
   );
 
-  // 爆弾設置ハンドラ
+  // 爆弾設置ハンドラ（二重発火防止デバウンス付き）
   const placeBomb = useCallback(() => {
-    if (gameStateRef.current !== 'PLAYING' || timeoutReasonRef.current !== null) return;
-    lastMyActionTimeRef.current = Date.now();
+    if (gameStateRef.current !== 'PLAYING' || disconnectModalRef.current !== null) return;
+    const now = typeof performance !== 'undefined' ? performance.now() : Date.now();
+    if (now - lastBombTriggerTimeRef.current < BOMB_TRIGGER_DEBOUNCE_MS) return;
+    lastBombTriggerTimeRef.current = now;
 
     if (isCpuMode) {
       cpuPendingBombRef.current = true;
@@ -293,25 +216,16 @@ const GameCanvas = forwardRef<GameCanvasHandle>((_, ref) => {
     }
   };
 
-  // ② 設定を変えて再戦（ロビーに戻る）
+  // ② ロビーに戻る（ルーム接続・Host/Guest・相手との接続を完全維持！）
   const handleReturnToLobby = () => {
-    if (!isCpuMode) {
-      leaveRoom('相手がロビーに戻りました。');
-    }
+    returnToLobby();
     router.push('/');
   };
 
-  // ③ 部屋を解散してホームへ
-  const handleLeaveGame = () => {
+  // ③ 明示的に部屋を解散／退出して切断
+  const handleLeaveRoom = () => {
     if (!isCpuMode) {
       leaveRoom(currentRole === 'host' ? 'ホストが部屋を解散しました。' : '相手が部屋を退出しました。');
-    }
-    router.push('/');
-  };
-
-  const handleReturnHome = () => {
-    if (!isCpuMode) {
-      leaveRoom('相手が部屋を退出しました。');
     }
     router.push('/');
   };
@@ -362,7 +276,7 @@ const GameCanvas = forwardRef<GameCanvasHandle>((_, ref) => {
       let currState: SimulationState;
       let stalledNow = false;
 
-      if (timeoutReasonRef.current === null) {
+      if (disconnectModalRef.current === null) {
         accumulator += dt;
 
         while (accumulator >= TICK_MS) {
@@ -370,7 +284,6 @@ const GameCanvas = forwardRef<GameCanvasHandle>((_, ref) => {
             const prev = cpuStateRef.current;
             const nowMs = Date.now();
 
-            // CPU AI用に SimBomb を Bomb 形式へ変換
             const aiBombs: Bomb[] = prev.bombs.map((b) => ({
               id: b.id,
               x: b.x,
@@ -404,7 +317,6 @@ const GameCanvas = forwardRef<GameCanvasHandle>((_, ref) => {
             };
             cpuPendingBombRef.current = false;
 
-            // CPU速度を元の約80%に調整
             const p2Inp = quantizeInput(
               cpuAction.moveVector.x * 0.8,
               cpuAction.moveVector.y * 0.8,
@@ -422,7 +334,6 @@ const GameCanvas = forwardRef<GameCanvasHandle>((_, ref) => {
             const tickRes = engine.tick(nowPerf);
             if (tickRes.stalled) {
               stalledNow = true;
-              // ストール中はアキュムレータを1ティック分にとどめ、復帰時の急加速を防ぐ
               accumulator = TICK_MS;
               if (tickRes.stallCount >= 8 && !isSyncStalledRef.current) {
                 isSyncStalledRef.current = true;
@@ -450,7 +361,6 @@ const GameCanvas = forwardRef<GameCanvasHandle>((_, ref) => {
         currState = engine ? engine.getState() : createInitialState();
       }
 
-      // 60fps 描画用補間係数 (0.0 〜 1.0)
       const alpha = stalledNow ? 1 : Math.min(1, Math.max(0, accumulator / TICK_MS));
 
       const drawP1 = {
@@ -465,8 +375,8 @@ const GameCanvas = forwardRef<GameCanvasHandle>((_, ref) => {
       // Canvas 描画
       ctx.clearRect(0, 0, canvas.width, canvas.height);
 
-      // 背景グリッド
-      ctx.strokeStyle = '#1F2937';
+      // アリーナ背景グリッド
+      ctx.strokeStyle = '#1E293B';
       ctx.lineWidth = 1;
       for (let x = 0; x < canvas.width; x += 40) {
         ctx.beginPath();
@@ -485,12 +395,19 @@ const GameCanvas = forwardRef<GameCanvasHandle>((_, ref) => {
       for (const bomb of currState.bombs) {
         const elapsedFrames = currState.frame - bomb.placedFrame;
         const isRed = Math.floor(elapsedFrames / 4) % 2 === 0;
+
+        // 危険範囲の薄いリング
+        ctx.strokeStyle = isRed ? 'rgba(239, 68, 68, 0.28)' : 'rgba(245, 158, 11, 0.18)';
+        ctx.lineWidth = 1.5;
+        ctx.beginPath();
+        ctx.arc(bomb.x, bomb.y, bomb.radius, 0, Math.PI * 2);
+        ctx.stroke();
+
         ctx.fillStyle = isRed ? '#EF4444' : '#F59E0B';
         ctx.beginPath();
         ctx.arc(bomb.x, bomb.y, 10, 0, Math.PI * 2);
         ctx.fill();
 
-        // 導火線炎
         ctx.fillStyle = '#FBBF24';
         ctx.beginPath();
         ctx.arc(bomb.x, bomb.y - 12, 3, 0, Math.PI * 2);
@@ -532,15 +449,15 @@ const GameCanvas = forwardRef<GameCanvasHandle>((_, ref) => {
       );
 
       // プレイヤー 2P (Red)
-      ctx.fillStyle = '#EF4444';
+      ctx.fillStyle = '#F43F5E';
       ctx.beginPath();
       ctx.arc(drawP2.x, drawP2.y, 14, 0, Math.PI * 2);
       ctx.fill();
-      ctx.strokeStyle = '#FCA5A5';
+      ctx.strokeStyle = '#FDA4AF';
       ctx.lineWidth = 3;
       ctx.stroke();
 
-      ctx.fillStyle = '#FCA5A5';
+      ctx.fillStyle = '#FDA4AF';
       ctx.font = 'bold 10px sans-serif';
       ctx.textAlign = 'center';
       ctx.fillText(
@@ -556,92 +473,119 @@ const GameCanvas = forwardRef<GameCanvasHandle>((_, ref) => {
     return () => cancelAnimationFrame(animId);
   }, [isCpuMode, currentRole, bombMode, bombInterval, p1DisplayName, p2DisplayName]);
 
-  // 未使用警告防止
-  void NEUTRAL_INPUT;
-
   return (
-    <div className="flex flex-col items-center gap-3 relative">
-      {/* HP & プレイヤー名表示 */}
-      <div className="flex justify-between items-center w-full max-w-[400px] text-xs sm:text-sm font-bold bg-gray-900/90 px-4 py-2.5 rounded-xl border border-gray-800 shadow-md">
-        <div className="flex flex-col">
-          <span className="text-blue-400 font-extrabold truncate max-w-[120px]">{p1DisplayName}</span>
-          <span className="text-xs">{p1Hp > 0 ? '❤️'.repeat(p1Hp) : '💀 DEAD'}</span>
+    <div className="flex flex-col items-center gap-2 w-full">
+      {/* HP & プレイヤー情報 HUD */}
+      <div className="flex justify-between items-center w-full max-w-[400px] bg-slate-900/90 backdrop-blur-md px-3.5 py-2 rounded-xl border border-slate-800 shadow-lg">
+        <div className="flex flex-col min-w-0">
+          <div className="flex items-center gap-1.5">
+            <span className="w-2.5 h-2.5 rounded-full bg-blue-500 ring-2 ring-blue-300/40 shrink-0" />
+            <span className="text-sky-300 font-black text-xs truncate max-w-[110px]">
+              {p1DisplayName}
+            </span>
+          </div>
+          <span className="text-xs mt-0.5 tracking-widest">
+            {p1Hp > 0 ? '❤️'.repeat(p1Hp) : '💀 DEAD'}
+          </span>
         </div>
-        <div className="text-gray-600 font-black text-xs px-2">VS</div>
-        <div className="flex flex-col items-end">
-          <span className="text-red-400 font-extrabold truncate max-w-[120px]">{p2DisplayName}</span>
-          <span className="text-xs">{p2Hp > 0 ? '❤️'.repeat(p2Hp) : '💀 DEAD'}</span>
+
+        <div className="px-2.5 py-0.5 rounded-md bg-slate-800 text-slate-400 font-black text-[10px] tracking-widest">
+          VS
+        </div>
+
+        <div className="flex flex-col items-end min-w-0">
+          <div className="flex items-center gap-1.5">
+            <span className="text-rose-300 font-black text-xs truncate max-w-[110px]">
+              {p2DisplayName}
+            </span>
+            <span className="w-2.5 h-2.5 rounded-full bg-rose-500 ring-2 ring-rose-300/40 shrink-0" />
+          </div>
+          <span className="text-xs mt-0.5 tracking-widest">
+            {p2Hp > 0 ? '❤️'.repeat(p2Hp) : '💀 DEAD'}
+          </span>
         </div>
       </div>
 
-      <div className="relative">
+      {/* Canvas アリーナ本体 */}
+      <div className="relative w-full max-w-[400px] aspect-square">
         <canvas
           ref={canvasRef}
           width={400}
           height={400}
-          className="bg-gray-900 border-2 border-gray-700 rounded-xl shadow-2xl touch-none"
+          className="w-full h-full bg-slate-950 border-2 border-slate-700/90 rounded-2xl shadow-2xl touch-none"
         />
 
-        {/* ディレイ同期待機インジケータ（通信遅延時に一時停止中であることを表示） */}
-        {!isCpuMode && isSyncStalled && !timeoutReason && gameState === 'PLAYING' && (
-          <div className="absolute top-3 left-1/2 -translate-x-1/2 px-3 py-1 bg-amber-950/90 border border-amber-500/60 text-amber-300 text-xs font-bold rounded-full shadow-lg flex items-center gap-1.5 pointer-events-none z-20">
-            <span className="w-2 h-2 rounded-full bg-amber-400 animate-ping" />
-            <span>通信同期中...</span>
+        {/* 再接続中 / 通信同期中インジケータ */}
+        {!isCpuMode &&
+          (serverStatus === 'reconnecting' || isSyncStalled) &&
+          !disconnectModalMsg &&
+          gameState === 'PLAYING' && (
+            <div className="absolute top-3 left-1/2 -translate-x-1/2 px-3 py-1 bg-amber-950/90 border border-amber-500/60 text-amber-300 text-xs font-bold rounded-full shadow-lg flex items-center gap-1.5 pointer-events-none z-20">
+              <span className="w-2 h-2 rounded-full bg-amber-400 animate-ping" />
+              <span>{serverStatus === 'reconnecting' ? '再接続中...' : '通信同期中...'}</span>
+            </div>
+          )}
+
+        {/* 実ネットワーク切断インジケータ */}
+        {!isCpuMode && serverStatus === 'disconnected' && !disconnectModalMsg && (
+          <div className="absolute top-3 left-1/2 -translate-x-1/2 px-3 py-1 bg-rose-950/95 border border-rose-500/70 text-rose-200 text-xs font-bold rounded-full shadow-lg flex items-center gap-1.5 pointer-events-none z-20">
+            <span className="w-2 h-2 rounded-full bg-rose-500" />
+            <span>ネットワーク切断（自動復帰待機中）</span>
           </div>
         )}
 
-        {/* タイムアウト・切断検知ダイアログ */}
-        {timeoutReason && (
-          <div className="absolute inset-0 bg-black/90 backdrop-blur-md rounded-xl flex flex-col items-center justify-center p-6 space-y-4 text-center z-50 animate-fade-in pointer-events-auto touch-auto">
-            <div className="w-14 h-14 rounded-full bg-amber-500/20 border-2 border-amber-500 flex items-center justify-center text-2xl">
-              ⚠️
+        {/* 相手の明示的な退出・解散通知ダイアログ */}
+        {disconnectModalMsg && (
+          <div className="absolute inset-0 bg-slate-950/90 backdrop-blur-md rounded-2xl flex flex-col items-center justify-center p-6 space-y-4 text-center z-50 animate-pop-in pointer-events-auto touch-auto">
+            <div className="w-14 h-14 rounded-2xl bg-rose-500/20 border-2 border-rose-500/60 flex items-center justify-center text-2xl">
+              🚪
             </div>
             <div className="space-y-1.5 max-w-xs">
-              <h3 className="text-lg font-black text-amber-400">
-                {timeoutReason === 'INACTIVE' ? '通信タイムアウト' : '接続切断'}
-              </h3>
-              <p className="text-sm text-gray-200 font-medium">{timeoutMessage}</p>
-              <p className="text-xs text-amber-300 font-bold">{countdown} 秒後に初期画面へ自動遷移します...</p>
+              <h3 className="text-lg font-black text-rose-300">対戦終了</h3>
+              <p className="text-sm text-slate-200 font-medium">{disconnectModalMsg}</p>
             </div>
             <button
               type="button"
               onClick={(e) => {
                 e.preventDefault();
                 e.stopPropagation();
-                handleReturnHome();
+                router.push('/');
               }}
-              className="px-6 py-3 bg-gradient-to-r from-blue-600 to-indigo-600 hover:from-blue-500 hover:to-indigo-500 border border-blue-400/50 font-black rounded-xl shadow-xl transition active:scale-95 text-sm text-white cursor-pointer pointer-events-auto z-50"
+              className="px-6 py-3 bg-gradient-to-r from-blue-600 to-indigo-600 hover:from-blue-500 hover:to-indigo-500 font-black rounded-xl shadow-xl transition active:scale-95 text-sm text-white cursor-pointer"
             >
-              🏠 今すぐ初期画面に戻る
+              🏠 ロビー / メニューへ戻る
             </button>
           </div>
         )}
 
-        {/* 勝敗判定リザルト画面（3つの選択肢） */}
-        {!timeoutReason && gameState !== 'PLAYING' && (
-          <div className="absolute inset-0 bg-black/90 backdrop-blur-md rounded-xl flex flex-col items-center justify-center p-6 space-y-4 animate-fade-in z-50 text-center pointer-events-auto touch-auto">
+        {/* 画面5: 試合終了・結果画面オーバーレイ */}
+        {!disconnectModalMsg && gameState !== 'PLAYING' && (
+          <div className="absolute inset-0 bg-slate-950/92 backdrop-blur-md rounded-2xl flex flex-col items-center justify-center p-5 space-y-4 animate-pop-in z-50 text-center pointer-events-auto touch-auto">
             <div className="space-y-1">
+              <span className="inline-block px-3 py-0.5 rounded-full bg-slate-800 border border-slate-700 text-[10px] font-bold text-slate-300 tracking-widest uppercase">
+                MATCH RESULT
+              </span>
               <h2
-                className={`text-4xl font-black ${
+                className={`text-4xl font-black tracking-tight ${
                   gameState === 'WIN'
-                    ? 'text-yellow-400'
+                    ? 'text-amber-400'
                     : gameState === 'DRAW'
-                    ? 'text-blue-300'
-                    : 'text-red-500'
+                    ? 'text-sky-300'
+                    : 'text-rose-500'
                 }`}
               >
-                {gameState === 'WIN' ? '🏆 VICTORY!' : gameState === 'DRAW' ? '🤝 DRAW!' : '💀 DEFEAT...'}
+                {gameState === 'WIN' ? '🏆 VICTORY!' : gameState === 'DRAW' ? '🤝 DRAW!' : '💀 DEFEAT'}
               </h2>
-              <p className="text-xs text-gray-400">
+              <p className="text-xs text-slate-400">
                 {gameState === 'WIN'
-                  ? 'お見事！勝利しました！'
+                  ? 'お見事！バトルに勝利しました！'
                   : gameState === 'DRAW'
-                  ? '相打ち！引き分けです！'
-                  : '惜しい！次は勝とう！'}
+                  ? '同時撃破による引き分けです！'
+                  : '惜しい！再戦してリベンジしよう！'}
               </p>
             </div>
 
-            <div className="w-full max-w-xs space-y-2.5 pt-2">
+            <div className="w-full max-w-xs space-y-2 pt-1">
               {/* ① 同じルールで即時再戦 */}
               <button
                 type="button"
@@ -650,13 +594,13 @@ const GameCanvas = forwardRef<GameCanvasHandle>((_, ref) => {
                   e.stopPropagation();
                   handleRetry();
                 }}
-                className="w-full py-3 bg-gradient-to-r from-blue-600 to-indigo-600 hover:from-blue-500 hover:to-indigo-500 font-black text-sm rounded-xl shadow-lg transition active:scale-95 flex items-center justify-center gap-2 cursor-pointer pointer-events-auto"
+                className="w-full py-3 bg-gradient-to-r from-blue-600 to-indigo-600 hover:from-blue-500 hover:to-indigo-500 font-black text-sm rounded-xl shadow-lg shadow-blue-600/25 transition active:scale-[0.98] flex items-center justify-center gap-2 text-white cursor-pointer"
               >
                 <span>🔄</span>
-                <span>同じルールで再戦</span>
+                <span>同じルールで再戦する</span>
               </button>
 
-              {/* ② 設定を変えて再戦（ロビーに戻る） */}
+              {/* ② ロビーに戻る（接続維持！） */}
               <button
                 type="button"
                 onClick={(e) => {
@@ -664,39 +608,53 @@ const GameCanvas = forwardRef<GameCanvasHandle>((_, ref) => {
                   e.stopPropagation();
                   handleReturnToLobby();
                 }}
-                className="w-full py-2.5 bg-amber-600 hover:bg-amber-500 text-black font-extrabold text-xs rounded-xl shadow-md transition active:scale-95 flex items-center justify-center gap-2 cursor-pointer pointer-events-auto"
+                className="w-full py-2.5 bg-emerald-600/20 hover:bg-emerald-600/30 text-emerald-300 border border-emerald-500/50 font-extrabold text-xs rounded-xl transition active:scale-[0.98] flex items-center justify-center gap-2 cursor-pointer"
               >
-                <span>⚙️</span>
-                <span>設定を変えて再戦 (ロビーに戻る)</span>
+                <span>🛡️</span>
+                <span>{isCpuMode ? 'メニューに戻る' : 'ロビーに戻る（接続維持）'}</span>
               </button>
 
-              {/* ③ 部屋を解散してホームへ */}
-              <button
-                type="button"
-                onClick={(e) => {
-                  e.preventDefault();
-                  e.stopPropagation();
-                  handleLeaveGame();
-                }}
-                className="w-full py-2.5 bg-gray-800 hover:bg-gray-700 text-gray-300 font-bold text-xs rounded-xl border border-gray-700 transition active:scale-95 flex items-center justify-center gap-2 cursor-pointer pointer-events-auto"
-              >
-                <span>🚪</span>
-                <span>部屋を解散してホームへ</span>
-              </button>
+              {/* ③ 明示的な部屋解散・退出 */}
+              {!isCpuMode && (
+                <button
+                  type="button"
+                  onClick={(e) => {
+                    e.preventDefault();
+                    e.stopPropagation();
+                    handleLeaveRoom();
+                  }}
+                  className="w-full py-2 bg-slate-900 hover:bg-rose-950/60 text-slate-400 hover:text-rose-300 font-bold text-xs rounded-xl border border-slate-800 hover:border-rose-500/40 transition active:scale-[0.98] flex items-center justify-center gap-1.5 cursor-pointer"
+                >
+                  <span>🚪</span>
+                  <span>{currentRole === 'host' ? '部屋を解散して切断' : '部屋を退出して切断'}</span>
+                </button>
+              )}
             </div>
           </div>
         )}
       </div>
 
-      {/* 対戦中の「部屋を出る」ボタン */}
-      {!timeoutReason && gameState === 'PLAYING' && (
-        <button
-          type="button"
-          onClick={handleLeaveGame}
-          className="text-xs text-gray-500 hover:text-gray-300 underline transition cursor-pointer"
-        >
-          対戦を終了してホームへ戻る
-        </button>
+      {/* 対戦中のアクションバー（ロビーに戻る＝接続維持 / 退出） */}
+      {!disconnectModalMsg && gameState === 'PLAYING' && (
+        <div className="flex items-center justify-between w-full max-w-[400px] px-1">
+          <button
+            type="button"
+            onClick={handleReturnToLobby}
+            className="text-[11px] font-bold text-sky-400 hover:text-sky-300 transition flex items-center gap-1 cursor-pointer"
+          >
+            <span>←</span>
+            <span>{isCpuMode ? 'メニューへ戻る' : 'ロビーへ戻る（接続維持）'}</span>
+          </button>
+          {!isCpuMode && (
+            <button
+              type="button"
+              onClick={handleLeaveRoom}
+              className="text-[11px] font-semibold text-slate-500 hover:text-rose-400 transition cursor-pointer"
+            >
+              部屋を出る
+            </button>
+          )}
+        </div>
       )}
     </div>
   );

@@ -46,8 +46,8 @@ export default function RoomPage() {
           type="text"
           placeholder="相手の部屋コードを入力"
           value={inputHostId}
-          onChange={(e) => setInputHostId(e.target.value.toUpperCase())}
-          className="w-full px-4 py-2 bg-gray-800 border border-gray-700 rounded text-center font-mono text-lg text-white focus:outline-none focus:border-blue-500 uppercase"
+          onChange={(e) => setInputHostId(e.target.value.toLowerCase().replace(/[^a-z0-9]/g, ''))}
+          className="w-full px-4 py-2 bg-gray-800 border border-gray-700 rounded text-center font-mono text-lg text-white focus:outline-none focus:border-blue-500"
         />
         <button
           onClick={() => connectToHost(inputHostId)}
