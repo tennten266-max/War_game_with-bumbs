@@ -455,8 +455,8 @@ export default function HomePage() {
                   autoCapitalize="none"
                   autoCorrect="off"
                   spellCheck={false}
-                  maxLength={12}
-                  placeholder="ルームIDを入力 (例: a8k2m9)"
+                  maxLength={6}
+                  placeholder="ルームIDを入力 (例: a / k4 / a8k2m9)"
                   value={inputHostId}
                   onChange={(e) => setInputHostId(normalizeRoomId(e.target.value))}
                   onKeyDown={(e) => {
@@ -467,7 +467,7 @@ export default function HomePage() {
                   className="w-full px-4 py-3.5 bg-slate-950/90 border border-slate-700/90 rounded-xl text-center text-lg font-mono font-bold tracking-[0.2em] text-emerald-300 placeholder:text-slate-600 placeholder:tracking-normal placeholder:font-sans placeholder:text-sm focus:outline-none focus:border-emerald-500 focus:ring-2 focus:ring-emerald-500/20 transition"
                 />
                 <p className="text-[10px] text-slate-500 text-center">
-                  数字 (0〜9) と小文字アルファベット (a〜z) の6文字ID
+                  数字 (0〜9) と小文字アルファベット (a〜z) の1〜6文字ID
                 </p>
               </div>
 
